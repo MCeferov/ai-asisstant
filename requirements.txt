@@ -1,0 +1,14 @@
+# JARVIS Windows — Gerekli paketler
+google-genai
+SpeechRecognition
+pyaudio
+psutil
+Pillow
+requests
+pyperclip
+mss
+pyautogui
+pyperclip
+winsdk
+opencv-python
+mediapipe

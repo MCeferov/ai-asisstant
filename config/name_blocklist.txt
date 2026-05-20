@@ -1,0 +1,3 @@
+# Asistan adinda yasak alt-dizgiler (kucuk harf, bosluksuz).
+# Her satira bir token. # ile baslayan satirlar yorumdur.
+# Ornek: ozel kelime eklemek icin asagiya yazin.
