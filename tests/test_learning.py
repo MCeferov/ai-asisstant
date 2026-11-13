@@ -67,6 +67,29 @@ def test_only_the_newest_lessons_reach_the_prompt():
     assert "qayda 59" in text and "qayda 19" not in text and "qayda 20" in text
 
 
+@with_temp_memory
+def test_an_interrupted_write_does_not_wipe_memory():
+    """Measured before the fix: a torn memory.json + one remembered contact
+    left only that contact — the user's name and every lesson were gone."""
+    mm.update_memory({"identity": {"name": {"value": "Tərlan"}}, "lessons": {"a": {"value": "qayda"}}})
+    mm.update_memory({"notes": {"x": {"value": "1"}}})          # creates the .bak
+    raw = mm.MEMORY_FILE.read_text(encoding="utf-8")
+    mm.MEMORY_FILE.write_text(raw[: len(raw) // 2], encoding="utf-8")
+    mm.remember_contact("Elnur", "Elnur Hüseynov")
+    mem = mm.load_memory()
+    assert mem["identity"]["name"]["value"] == "Tərlan", mem
+    assert mem["lessons"]["a"]["value"] == "qayda"
+    assert mem["contacts"]["elnur"]["value"] == "Elnur Hüseynov"
+
+
+@with_temp_memory
+def test_writes_leave_no_temp_files():
+    mm.update_memory({"a": {"b": {"value": "c"}}})
+    mm.update_memory({"a": {"d": {"value": "e"}}})
+    names = sorted(p.name for p in mm.MEMORY_FILE.parent.iterdir())
+    assert names == ["memory.json", "memory.json.bak"], names
+
+
 if __name__ == "__main__":
     failures = 0
     for name, fn in sorted(globals().items()):

@@ -18,3 +18,7 @@ venv/
 # ── Runtime output ───────────────────────────────────────────────────────────
 logs/
 *.log
+memory/reminders.json
+memory/history.jsonl
+memory/*.bak
+memory/*.tmp

@@ -30,7 +30,7 @@ from dataclasses import dataclass
 from difflib import SequenceMatcher
 
 import computer as C
-from agent.language import ascii_fold, matches_name
+from agent.language import ascii_fold, possible_stems
 from agent.registry import ToolContext, ToolResult
 from memory.memory_manager import forget_contact, learned_contact, remember_contact
 
@@ -125,11 +125,30 @@ def fuzzy_contains(haystack: str, needle: str, threshold: float = 0.78) -> bool:
     return False
 
 
-def _token_match(spoken: str, seen: str) -> bool:
-    if matches_name(spoken, seen):
-        return True
+def _token_strength(spoken: str, seen: str) -> int:
+    """How a spoken word matches a word on screen: 2 same name, 1 OCR-near, 0 no.
+
+    Direction matters. The user's word may carry a suffix ("Elnurə" → Elnur),
+    but a name on screen is never inflected — stripping "-a" from a contact
+    called "Elnura" made it an exact match for "Elnur" and could send a
+    message to the wrong person.
+    """
     a, b = _norm(spoken), _norm(seen)
-    return len(a) >= 4 and len(b) >= 4 and SequenceMatcher(None, a, b).ratio() >= 0.8
+    if not a or not b:
+        return 0
+    if a == b or b in {_norm(stem) for stem in possible_stems(spoken)}:
+        return 2
+    # OCR swaps letters ("Hüseynov" → "Hiiseynov"); it does not append them.
+    # One name being the start of the other is a different name.
+    if a.startswith(b) or b.startswith(a):
+        return 0
+    if len(a) >= 4 and len(b) >= 4 and SequenceMatcher(None, a, b).ratio() >= 0.8:
+        return 1
+    return 0
+
+
+def _token_match(spoken: str, seen: str) -> bool:
+    return _token_strength(spoken, seen) > 0
 
 
 # How letters are said aloud (Azerbaijani, English, Russian-influenced), so a
@@ -166,9 +185,21 @@ def sounds_like_acronym(spoken: str, acronym: str) -> bool:
     return False
 
 
+def _word_strength(spoken: str, raw_token: str, truncated: bool = False) -> int:
+    strength = _token_strength(spoken, raw_token)
+    if strength:
+        return strength
+    if _is_acronym(raw_token) and sounds_like_acronym(spoken, raw_token):
+        return 1
+    # "Elnur Hüs…": a name cut short by the chat list still names the person.
+    a, b = _norm(spoken), _norm(raw_token)
+    if truncated and len(b) >= 2 and a.startswith(b):
+        return 1
+    return 0
+
+
 def _word_matches(spoken: str, raw_token: str) -> bool:
-    return _token_match(spoken, _norm(raw_token)) or (
-        _is_acronym(raw_token) and sounds_like_acronym(spoken, raw_token))
+    return _word_strength(spoken, raw_token) > 0
 
 
 def _raw_tokens(text: str) -> list[str]:
@@ -179,19 +210,29 @@ def _raw_tokens(text: str) -> list[str]:
 def name_match(text: str, recipient: str) -> tuple[bool, bool]:
     """(all recipient words are present, the line is exactly that name)."""
     # "ODC qrupu", "Team qrupundan": the kind of chat is not part of its name.
-    wanted = [w for w in _norm(recipient).split()
-              if not w.startswith(_GENERIC_WORD_STEMS)] or _norm(recipient).split()
+    # Words as spoken (not folded): suffix stripping needs the real letters —
+    # "Elvinə" loses its "-ə", but folded "elvine" has no suffix to strip.
+    spoken = re.sub(r"[^\w\s]", " ", recipient or "").split()
+    wanted = [w for w in spoken if not _norm(w).startswith(_GENERIC_WORD_STEMS)] or spoken
     seen = _raw_tokens(text)
     if not wanted or not seen:
         return False, False
+    cut = {m.group(1) for m in re.finditer(r"(\w+)\s*(?:\.\.\.|…)", text or "")}
     used: set[int] = set()
+    all_strong = True
     for word in wanted:
-        hit = next((i for i, s in enumerate(seen) if i not in used and _word_matches(word, s)),
-                   None)
-        if hit is None:
+        best, best_strength = None, 0
+        for i, token in enumerate(seen):
+            if i in used:
+                continue
+            strength = _word_strength(word, token, token in cut)
+            if strength > best_strength:
+                best, best_strength = i, strength
+        if best is None:
             return False, False
-        used.add(hit)
-    return True, len(used) == len(seen)
+        used.add(best)
+        all_strong = all_strong and best_strength == 2
+    return True, all_strong and len(used) == len(seen)
 
 
 # ── Screen geometry ──────────────────────────────────────────────────────────
@@ -425,16 +466,30 @@ def pick_search_result(app: ChatApp, snap: Snapshot, recipient: str) -> Pick:
 
     if not candidates:
         return Pick()
+    # A row's preview sits right under its title; when it starts with the same
+    # name ("Elnur Hüseynov is al…") it is not a second person.
+    lo, hi = 22 * snap.scale, 52 * snap.scale
+    candidates = [(ln, ex) for ln, ex in candidates
+                  if not any(other is not ln and lo <= ln.top - other.top <= hi
+                             and abs(ln.left - other.left) < 40 * snap.scale
+                             for other, _ in candidates)]
     exact = [c for c, is_exact in candidates if is_exact]
     if exact:
         return Pick(exact[0])
-    names = []
+    names: list[str] = []
     for line, _ in candidates:
-        if _norm(line.name) not in {_norm(n) for n in names}:
+        if not any(_same_person(line.name, n) for n in names):
             names.append(line.name)
     if len(names) > 1:
         return Pick(ambiguous=tuple(names[:5]))
     return Pick(candidates[0][0])
+
+
+def _same_person(a: str, b: str) -> bool:
+    """Equal names, or one is the other cut short ("Elnur Hüs…" / "Elnur Hüseynov")."""
+    x = _norm(re.sub(r"(\.\.\.|…)", "", a))
+    y = _norm(re.sub(r"(\.\.\.|…)", "", b))
+    return bool(x and y) and (x == y or x.startswith(y) or y.startswith(x))
 
 
 # ── Steps ────────────────────────────────────────────────────────────────────
@@ -561,6 +616,9 @@ def open_chat(app_key: str, recipient: str, ctx: ToolContext) -> ToolResult:
         if not ctx.sleep(0.6):
             break
     ctx.done(STEP_VERIFY, ok=False)
+    # A cancel ends the loop above early; it is not evidence that the learned
+    # contact is wrong, so stop here instead of forgetting it and retrying.
+    ctx.check_cancelled()
     if recipient != spoken:
         # The learned name stopped working (renamed contact, OCR slip when it
         # was learned): forget it and retry with what the user actually said.
@@ -655,18 +713,20 @@ def send_message(app_key: str, recipient: str, message: str,
     C.press_key("enter")
     ctx.sleep(0.9)
 
-    composer_empty = in_transcript = False
+    composer_empty = in_transcript = placeholder_back = False
     for _ in range(5):
         snap = _snapshot(hwnd)
         if snap is None:
             break
         back = find_composer_placeholder(app, snap)
-        composer_empty = back is not None
-        if composer_empty:
+        placeholder_back = back is not None
+        if placeholder_back:
+            composer_empty = True
             in_transcript = fuzzy_contains(_transcript_text(app, snap, back.top - snap.origin[1]), probe)
-        else:
+        elif len(snap.words) >= 5:
             # Placeholder unreadable (other UI language): fall back to "the
-            # composer no longer holds the text".
+            # composer no longer holds the text". Needs a screen OCR actually
+            # read — an empty read is not an empty composer.
             composer_empty = not fuzzy_contains(_composer_zone_text(snap, int(snap.height * 0.88)), probe)
             in_transcript = composer_empty and fuzzy_contains(
                 _transcript_text(app, snap, int(snap.height * 0.88)), probe)
@@ -675,6 +735,12 @@ def send_message(app_key: str, recipient: str, message: str,
         if not ctx.sleep(0.7):
             break
 
+    if composer_empty and not in_transcript and not placeholder_back:
+        ctx.done(STEP_SEND, ok=False)
+        return ToolResult.failure(
+            "Mesajın göndərildiyini ekrandan təsdiqləyə bilmədim.",
+            "Göndərilmiş ola bilər — istifadəçidən tətbiqə baxmağı xahiş et, təkrar göndərmə.",
+        )
     if not composer_empty:
         ctx.done(STEP_SEND, ok=False)
         return ToolResult.failure(

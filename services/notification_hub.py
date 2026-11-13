@@ -306,4 +306,5 @@ def sync_inbox_from_notifications() -> None:
     for note in notes or []:
         parsed = _parse_whatsapp(note)
         if parsed:
-            record_inbox_message(parsed[0], parsed[1], full_text=parsed[1])
+            record_inbox_message(parsed[0], parsed[1], full_text=parsed[1],
+                                 received_at=_created_at(note))

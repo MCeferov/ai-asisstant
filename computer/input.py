@@ -67,6 +67,10 @@ VK_CODES: dict[str, int] = {
     "win": 0x5B, "windows": 0x5B, "lwin": 0x5B, "rwin": 0x5C, "apps": 0x5D,
     "f1": 0x70, "f2": 0x71, "f3": 0x72, "f4": 0x73, "f5": 0x74, "f6": 0x75,
     "f7": 0x76, "f8": 0x77, "f9": 0x78, "f10": 0x79, "f11": 0x7A, "f12": 0x7B,
+    # Media keys: every player that registers with Windows media controls
+    # (Spotify, YouTube in a browser, Windows Media Player) obeys these.
+    "volume_mute": 0xAD, "volume_down": 0xAE, "volume_up": 0xAF,
+    "media_next": 0xB0, "media_prev": 0xB1, "media_stop": 0xB2, "media_play_pause": 0xB3,
 }
 for _c in "abcdefghijklmnopqrstuvwxyz":
     VK_CODES[_c] = ord(_c.upper())

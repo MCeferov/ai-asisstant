@@ -45,7 +45,7 @@ from services.notification_hub import start_notification_hub
 import agent.tools  # noqa: F401  — importing registers every tool
 from agent import language
 from agent.registry import ToolContext, ToolResult, registry
-from agent.task import ConfirmationBroker, Task
+from agent.task import CONFIRMATION_TIMEOUT, ConfirmationBroker, Permission, Task
 
 logging.basicConfig(
     level=logging.INFO,
@@ -151,11 +151,19 @@ def load_system_prompt() -> str:
 
 
 class MiraLive:
-    def __init__(self, ui: MiraUI):
+    def __init__(self, ui: MiraUI, history=None):
+        from services.history import History
+
+        self.history = history or History(enabled=bool(get_app_config_value("save_history", True)))
         self.ui             = ui
         self.session        = None
         self._playback_q: queue.Queue | None = None
         self._pending_frames: list[bytes] = []
+        self._tool_tasks: set[asyncio.Task] = set()
+        # Set when the user interrupts: the rest of the current model turn is
+        # dropped instead of being played after the interruption.
+        self._drop_turn_audio = False
+        self._last_audio_sent = 0.0
         self.out_queue      = None
         self._loop          = None
         self._is_speaking   = False
@@ -172,10 +180,15 @@ class MiraLive:
         # Agent state: at most one task in flight, at most one confirmation.
         self.current_task: Task | None = None
         self.confirmations = ConfirmationBroker()
+        from services.reminders import ReminderService
+
+        self.reminders = ReminderService(self._on_reminder_due)
+        self.reminders.start()
         self.confirmations.set_listener(self._on_confirmation_change)
 
         self.ui.on_confirm_response = self.confirmations.resolve
         self.ui.on_cancel_task = self.cancel_current_task
+        self.ui.on_interrupt = self.interrupt
         self.ui.on_text_command  = self._on_text_command
         self.ui.on_pause_toggle  = self._on_pause_toggle
         self.ui.on_effects_state_change = self._on_effects_state_change
@@ -337,6 +350,30 @@ class MiraLive:
                 self.notify_system_notification(
                     item[1], item[2], item[3] if len(item) > 3 else ""
                 )
+            elif kind == "reminder":
+                self._announce_reminder(item[1], item[2] == "late")
+
+    def _on_reminder_due(self, reminder, late: bool) -> None:
+        """Scheduler thread: show it now, say it as soon as there is a session."""
+        self.ui.write_log(f"SYS: ⏰ Xatırlatma: {reminder.text}" + (" (gecikmiş)" if late else ""))
+        self.ui.bring_to_front()
+        try:
+            import winsound
+
+            winsound.MessageBeep(winsound.MB_ICONASTERISK)
+        except RuntimeError:
+            pass
+        if self.session is None:
+            _enqueue_alert(("reminder", reminder.text, "late" if late else ""))
+            return
+        self._announce_reminder(reminder.text, late)
+
+    def _announce_reminder(self, text: str, late: bool) -> None:
+        note = " Proqram bağlı olduğu üçün bu xatırlatma gecikib — bunu da qeyd et." if late else ""
+        self._speak_proactive(
+            f"[SİSTEM: Xatırlatma vaxtıdır. İstifadəçiyə qısa və aydın de: {text}.{note}]",
+            force=True,
+        )
 
     def _on_text_command(self, text: str):
         if self._paused:
@@ -358,6 +395,7 @@ class MiraLive:
             return
 
         self.ui.write_log(f"Siz: {text}")
+        self.history.append("user", text)
         if not self._send_text(text):
             self.ui.write_log("ERR: MIRA bağlantısı hələ hazır deyil.")
 
@@ -367,6 +405,7 @@ class MiraLive:
             q.put(item)
 
     async def _interrupt_audio(self):
+        self._drop_turn_audio = True
         q = self._playback_q
         if q is not None:
             while True:
@@ -437,6 +476,12 @@ class MiraLive:
             parts.append(loc_ctx)
         if mem_str:
             parts.append(mem_str + "\n\n")
+        if self._resume_handle is None:
+            # A fresh session remembers nothing; give it the last exchanges so
+            # a restart does not lose the thread of the conversation.
+            recent = self.history.prompt_context()
+            if recent:
+                parts.append(recent + "\n")
         parts.append(sys_p)
 
         tools: list = [{"function_declarations": TOOL_DECLARATIONS}]
@@ -486,21 +531,32 @@ class MiraLive:
             log=lambda m: self.ui.set_task(task.snapshot()),
             set_status=self.ui.set_state,
             ui=self.ui,
+            reminders=self.reminders,
         )
 
         loop = asyncio.get_event_loop()
-        timeout = tool.timeout if tool else 60.0
+        # The budget includes the time a confirmation may wait for the user;
+        # before, a click between the tool timeout and the confirmation timeout
+        # ran an action the model had already been told had failed.
+        timeout = (tool.timeout if tool else 60.0) + 15
+        if tool is not None and tool.permission is not Permission.SAFE:
+            timeout += CONFIRMATION_TIMEOUT
         try:
             result = await asyncio.wait_for(
                 loop.run_in_executor(None, lambda: registry.execute(name, args, ctx)),
-                timeout=timeout + 15,
+                timeout=timeout,
             )
         except asyncio.TimeoutError:
-            task.fail("Vaxt bitdi")
+            self._abandon(task)
             result = ToolResult.failure(f"{name} vaxt aşımına uğradı.")
-
-        self.ui.set_task(task.snapshot())
-        self.current_task = None
+        except asyncio.CancelledError:
+            # Session dropped mid-tool: stop the worker and close the card.
+            self._abandon(task)
+            raise
+        finally:
+            self.ui.set_task(task.snapshot())
+            if self.current_task is task:
+                self.current_task = None
 
         if result.ok:
             with self._speaking_lock:
@@ -526,6 +582,31 @@ class MiraLive:
         if result.detail:
             payload["detail"] = result.detail
         return types.FunctionResponse(id=fc.id, name=name, response=payload)
+
+    def _abandon(self, task: Task) -> None:
+        """Stop a tool we will no longer wait for: its worker thread sees the
+        cancel at its next step, and a pending confirmation is answered "no"."""
+        task.cancel()
+        if self.confirmations.pending is not None:
+            self.confirmations.resolve(False)
+
+    async def _run_tool_calls(self, calls) -> None:
+        """Runs beside the receive loop, so speech and the user's spoken
+        "bəli"/"dayan" are processed while a tool waits or works."""
+        responses = [await self._execute_tool(fc) for fc in calls]
+        session = self.session
+        if session is None:
+            return
+        await session.send_tool_response(function_responses=responses)
+        if self._pending_frames:
+            await self._send_camera_frames()
+
+    def interrupt(self) -> None:
+        """Esc / a spoken "dayan": stop the running task and silence the reply."""
+        self.cancel_current_task()
+        loop = self._loop
+        if loop is not None:
+            asyncio.run_coroutine_threadsafe(self._interrupt_audio(), loop)
 
     async def _send_realtime(self):
         while True:
@@ -569,10 +650,15 @@ class MiraLive:
             # Half duplex: without echo cancellation the model would hear (and
             # answer) its own voice from the speakers.
             closed = self._is_speaking or time.monotonic() < self._mic_open_at
+        now = time.monotonic()
         if closed or self.ui.muted:
-            # Silence, not nothing: the 3.x Live models close a session that
-            # receives no input for ~2 minutes ("client inactivity").
+            # The 3.x Live models close a session that receives no input for
+            # ~2 minutes ("client inactivity"). A short silence every 10 s keeps
+            # it open; streaming silence continuously spent audio quota on nothing.
+            if now - self._last_audio_sent < 10.0:
+                return
             data = bytes(len(data))
+        self._last_audio_sent = now
         self._queue_mic_chunk(data)
 
     async def _listen_audio(self):
@@ -631,6 +717,9 @@ class MiraLive:
                         continue
                     if item is _CLEAR:
                         writer.clear()
+                        # A chunk taken just before the interrupt may have set
+                        # "speaking" again; the clear marker settles it.
+                        self.set_speaking(False)
                     elif item is None:                 # end of the model's turn
                         writer.end_turn()
                         self.set_speaking(False)
@@ -663,7 +752,7 @@ class MiraLive:
         try:
             while True:
                 async for response in self.session.receive():
-                    if response.data:
+                    if response.data and not self._drop_turn_audio:
                         self._play(response.data)
 
                     update = response.session_resumption_update
@@ -711,19 +800,22 @@ class MiraLive:
                                         await self._interrupt_audio()
 
                         if sc.turn_complete:
-                            # Sentinel: ses kuyruğundaki tüm chunk'lar çalındıktan
-                            # sonra SPEAKING → LISTENING geçişi yapılsın.
+                            # End-of-turn marker: SPEAKING → LISTENING once the
+                            # queued audio has actually been played.
                             self._play(None)
+                            self._drop_turn_audio = False
 
                             full_in = " ".join(in_buf).strip()
                             if full_in:
                                 self.ui.write_log(f"Siz: {full_in}")
+                                self.history.append("user", full_in)
                                 self._handle_spoken_intent(full_in)
                             in_buf = []
 
                             full_out = " ".join(out_buf).strip()
                             if full_out:
                                 self.ui.write_log(f"{get_assistant_display_name()}: {full_out}")
+                                self.history.append("assistant", full_out)
                                 if output_noise_samples:
                                     self.ui.write_debug(
                                         "Kısmen filtrelenen ses transcripti: " + " | ".join(output_noise_samples),
@@ -742,20 +834,27 @@ class MiraLive:
                             output_noise_samples = []
 
                     if response.tool_call:
-                        fn_responses = []
-                        for fc in response.tool_call.function_calls:
-                            fr = await self._execute_tool(fc)
-                            fn_responses.append(fr)
-                        await self.session.send_tool_response(
-                            function_responses=fn_responses)
-                        if self._pending_frames:
-                            await self._send_camera_frames()
+                        # Not awaited here: awaiting blocked this loop for the
+                        # whole tool, so a confirmation could be neither asked
+                        # aloud nor answered by voice.
+                        job = asyncio.create_task(
+                            self._run_tool_calls(response.tool_call.function_calls))
+                        self._tool_tasks.add(job)
+                        job.add_done_callback(self._tool_done)
 
         except ReconnectRequested:
             raise
         except Exception:
             log.exception("receive loop failed")
             raise
+        finally:
+            for job in list(self._tool_tasks):
+                job.cancel()
+
+    def _tool_done(self, job: asyncio.Task) -> None:
+        self._tool_tasks.discard(job)
+        if not job.cancelled() and job.exception() is not None:
+            log.error("tool call failed", exc_info=job.exception())
 
     async def _send_camera_frames(self) -> None:
         """Show the model what the camera sees.
@@ -895,6 +994,8 @@ class MiraLive:
                         )
                         self._send_identity_bootstrap()
                     self.flush_pending_alerts()
+                    # Cleared in the finally below: alerts and typed text that
+                    # arrive during a reconnect must queue, not go to a dead socket.
 
                     tg.create_task(self._send_realtime())
                     tg.create_task(self._listen_audio())
@@ -946,6 +1047,9 @@ class MiraLive:
                     elif reason != "idle":
                         retry_after = 10.0 if reason == "quota" else 5.0
 
+            # The socket is gone whichever way the block ended.
+            self.session = None
+
             if needs_key:
                 needs_key = False
                 self.ui.prompt_for_api_key()
@@ -994,6 +1098,10 @@ def main():
             log.exception("diagnostics failed")
 
     ui = MiraUI()
+    from services.history import History
+
+    history = History(enabled=bool(get_app_config_value("save_history", True)))
+    ui.show_history(history.recent(20))
     mira_ref: dict[str, MiraLive | None] = {"live": None}
 
     def on_whatsapp_incoming(sender: str, preview: str):
@@ -1024,7 +1132,7 @@ def main():
 
     def runner():
         ui.wait_for_api_key()
-        mira = MiraLive(ui)
+        mira = MiraLive(ui, history)
         mira_ref["live"] = mira
         try:
             asyncio.run(mira.run())

@@ -18,6 +18,10 @@ from dataclasses import dataclass, field
 from enum import Enum
 
 
+# How long a confirmation waits for the user. Tool timeouts must allow for it.
+CONFIRMATION_TIMEOUT = 90.0
+
+
 class StepStatus(str, Enum):
     PENDING = "pending"
     ACTIVE = "active"
@@ -145,9 +149,14 @@ class Task:
         return None
 
     # ── Outcome ─────────────────────────────────────────────────────────────
+    def _finished(self) -> bool:
+        # The first outcome wins: a late "success" from a tool thread that kept
+        # running after its timeout must not turn a reported failure into DONE.
+        return self._status in (TaskStatus.DONE, TaskStatus.FAILED, TaskStatus.CANCELLED)
+
     def succeed(self, detail: str = "") -> None:
         with self._lock:
-            if self._status is TaskStatus.CANCELLED:
+            if self._finished():
                 return
             for step in self._steps:
                 if step[1] in (StepStatus.ACTIVE, StepStatus.PENDING):
@@ -157,7 +166,7 @@ class Task:
 
     def fail(self, error: str) -> None:
         with self._lock:
-            if self._status is TaskStatus.CANCELLED:
+            if self._finished():
                 return
             for step in self._steps:
                 if step[1] is StepStatus.ACTIVE:
@@ -241,7 +250,7 @@ class ConfirmationBroker:
             return self._pending
 
     def request(self, tool: str, summary: str, detail: str,
-                permission: Permission, *, timeout: float = 90.0) -> bool | None:
+                permission: Permission, *, timeout: float = CONFIRMATION_TIMEOUT) -> bool | None:
         confirmation = PendingConfirmation(tool, summary, detail, permission)
         with self._lock:
             if self._pending is not None:

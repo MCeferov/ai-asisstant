@@ -192,6 +192,7 @@ class MiraUI:
         self.on_effects_state_change = None
         self.on_confirm_response = None
         self.on_cancel_task = None
+        self.on_interrupt = None
 
         # ── State ───────────────────────────────────────────────────────────
         self.muted = False
@@ -210,6 +211,7 @@ class MiraUI:
         self._camera = None
         self._hand = None
         self._camera_active = False
+        self._camera_gen = 0               # guards against overlapping open/close
         self._vision = None
         self._images: dict[str, ImageTk.PhotoImage] = {}   # keep references alive
         self._orb_frames: dict[str, list[ImageTk.PhotoImage]] = {}
@@ -279,6 +281,7 @@ class MiraUI:
         t.tag_config("sys", foreground=TEXT_FAINT, font=f(9), justify="center", spacing1=8)
         t.tag_config("err", foreground=RED, font=f(10), justify="center", spacing1=10)
         t.tag_config("stamp", foreground=TEXT_FAINT, font=f(8))
+        t.tag_config("old", foreground=TEXT_MUTED)              # previous session, dimmed
         self._log_window = self.c.create_window(0, 0, window=t, anchor="nw")
 
         self._input_var = tk.StringVar()
@@ -341,6 +344,8 @@ class MiraUI:
         self._draw_main(main)
         if self._vision is not None:
             self._vision.layout((right + 16, M, W - M, H - M) if vision_w else None)
+        if self._confirmation is not None:
+            self._render_confirmation(self._confirmation)     # re-centre on resize
         self._raise_dynamic()
 
     def _draw_card(self, key: str, box, radius: int = 22, glow: int = 0, fill=A.CARD,
@@ -360,7 +365,7 @@ class MiraUI:
             ("mic", IC["mic"], "Mikrofon (F4)", self._toggle_mute),
             ("pause", IC["pause"], "Dayandır / davam (F5)", self._toggle_pause),
             ("camera", IC["camera"], "Görmə və əl idarəsi (F7)",
-             lambda: self.write_log(f"SYS: {self.toggle_camera()}")),
+             self._toggle_camera_from_ui),
         ]
         for i, spec in enumerate(buttons):
             self._rail_button(cx, y0 + 110 + i * 62, *spec)
@@ -756,6 +761,35 @@ class MiraUI:
         t.see("end")
         t.configure(state="disabled")
 
+    def show_history(self, entries) -> None:
+        """Previous conversation, shown once at start-up above the new one."""
+        if not entries:
+            return
+
+        def render():
+            t = self.log_text
+            t.configure(state="normal")
+            day = time.strftime("%d.%m", time.localtime(entries[0].at))
+            t.insert("end", f"Əvvəlki söhbət · {day}\n", "sys")
+            name = get_assistant_display_name()
+            for e in entries:
+                stamp = time.strftime("%H:%M", time.localtime(e.at))
+                if e.role == "user":
+                    t.insert("end", "Siz  ", "user_head")
+                    t.insert("end", stamp + "\n", ("user_head", "stamp"))
+                    t.insert("end", e.text + "\n", ("user", "old"))
+                else:
+                    t.insert("end", " ", "ai_head")
+                    t.image_create("end", image=self._mini_orb, padx=2)
+                    t.insert("end", f"  {name.title()}  ", "ai_head")
+                    t.insert("end", stamp + "\n", ("ai_head", "stamp"))
+                    t.insert("end", e.text + "\n", ("ai", "old"))
+            t.insert("end", "Yeni sessiya\n", "sys")
+            t.see("end")
+            t.configure(state="disabled")
+
+        self.root.after(0, render)
+
     def write_debug(self, text: str, level: str = "INFO") -> None:
         clean = " ".join(str(text or "").split())
         if clean:
@@ -783,16 +817,19 @@ class MiraUI:
                              str(body or "").strip()) if p]
         self.write_log("SYS: " + " · ".join(parts))
 
-    def wake_up(self) -> None:
+    def bring_to_front(self) -> None:
         def show():
             self.root.deiconify()
             self.root.attributes("-topmost", True)
             self.root.lift()
             self.root.focus_force()
             self.root.after(2500, lambda: self.root.attributes("-topmost", False))
-            self.write_log("SYS: Dinləyirəm.")
 
         self.root.after(0, show)
+
+    def wake_up(self) -> None:
+        self.bring_to_front()
+        self.write_log("SYS: Dinləyirəm.")
 
     def prompt_for_api_key(self) -> None:
         """Bring the settings dialog up because the current key was rejected."""
@@ -832,26 +869,33 @@ class MiraUI:
         if not done.wait(timeout):
             return "UI əməliyyatı vaxt aşımına uğradı."
         return holder[0]
+    # Note: a str result (timeout/exception) is a failure for callers that
+    # expect (ok, message) tuples — see agent.tools._ui_call.
 
     # ── Vision (camera + hand control) ───────────────────────────────────────
-    def open_camera(self) -> str:
+    # Camera operations return (ok, message) so the tools can report failure
+    # honestly; they used to wrap any returned string — errors included — as
+    # success.
+    def open_camera(self) -> tuple[bool, str]:
         from services.hand_control import hand_control_available, missing_deps_message
         from vision_panel import VisionPanel
 
         if not hand_control_available():
-            return missing_deps_message()
+            return False, missing_deps_message()
         if self._camera_active:
-            return "Kamera artıq açıqdır."
+            return True, "Kamera artıq açıqdır."
         self._camera_active = True
+        self._camera_gen += 1
         self._vision = VisionPanel(self, on_close=self.close_camera)
         self._layout()
+        self._refresh_rail()
         # Opening a webcam blocks for a second or more; doing it here froze the
         # whole window and overran the tool's UI timeout.
-        threading.Thread(target=self._start_camera_worker, daemon=True,
-                         name="mira-camera-open").start()
-        return "Kamera açılır. Əl idarəsi bir neçə saniyəyə aktiv olacaq."
+        threading.Thread(target=self._start_camera_worker, args=(self._camera_gen,),
+                         daemon=True, name="mira-camera-open").start()
+        return True, "Kamera açılır. Əl idarəsi bir neçə saniyəyə aktiv olacaq."
 
-    def _start_camera_worker(self) -> None:
+    def _start_camera_worker(self, gen: int) -> None:
         from computer.desktop import get_screen_size
         from services.hand_control import HandController, gesture_config_from_app_config
         from services.mira_camera import MiraCamera
@@ -865,10 +909,14 @@ class MiraUI:
         if not ok:
             cam.stop()
             self.write_log(f"SYS: Kamera başlamadı — {err}")
-            self.root.after(0, lambda: self._vision and self._vision.show_error(err))
-            self.root.after(3500, self.close_camera)
+            self.root.after(0, lambda: self._camera_gen == gen and self._vision
+                            and self._vision.show_error(err))
+            # Only close *this* attempt: the user may have reopened meanwhile.
+            self.root.after(3500, lambda: self._camera_gen == gen and self.close_camera())
             return
-        if not self._camera_active:          # closed while we were starting
+        if gen != self._camera_gen or not self._camera_active:
+            # Closed (or closed and reopened) while this worker was starting:
+            # installing it would leave an untracked second hand controller.
             hand.stop()
             cam.stop()
             return
@@ -877,10 +925,11 @@ class MiraUI:
         self.write_log(f"SYS: Kamera aktivdir ({w}×{h}) · əl idarəsi açıq")
         self.root.after(0, lambda: self._vision and self._vision.attach(hand))
 
-    def close_camera(self) -> str:
+    def close_camera(self) -> tuple[bool, str]:
         if not self._camera_active:
-            return "Kamera onsuz da bağlıdır."
+            return True, "Kamera onsuz da bağlıdır."
         self._camera_active = False
+        self._camera_gen += 1
         hand, cam, vision = self._hand, self._camera, self._vision
         self._hand, self._camera, self._vision = None, None, None
         if vision is not None:
@@ -890,10 +939,14 @@ class MiraUI:
         if cam:
             cam.stop()
         self._layout()
-        return "Kamera bağlandı, əl idarəsi dayandırıldı."
+        self._refresh_rail()
+        return True, "Kamera bağlandı, əl idarəsi dayandırıldı."
 
-    def toggle_camera(self) -> str:
+    def toggle_camera(self) -> tuple[bool, str]:
         return self.close_camera() if self._camera_active else self.open_camera()
+
+    def _toggle_camera_from_ui(self) -> None:
+        self.write_log(f"SYS: {self.toggle_camera()[1]}")
 
     def _on_minimize(self, event) -> None:
         # Hand control is for driving *other* windows; when MIRA is minimised
@@ -950,8 +1003,20 @@ class MiraUI:
         self.root.bind("<F4>", lambda _e: self._toggle_mute())
         self.root.bind("<F5>", lambda _e: self._toggle_pause())
         self.root.bind("<F11>", lambda _e: self._toggle_fullscreen())
-        self.root.bind("<F7>", lambda _e: self.write_log(f"SYS: {self.toggle_camera()}"))
-        self.root.bind("<Escape>", lambda _e: self._cancel_task())
+        self.root.bind("<F7>", lambda _e: self._toggle_camera_from_ui())
+        self.root.bind("<Escape>", self._on_escape)
+
+    def _on_escape(self, _event=None) -> None:
+        """Esc in the input clears what was typed; anywhere else it interrupts:
+        stops the running task and cuts MIRA's reply short."""
+        if self.root.focus_get() is self._entry and not getattr(self, "_showing_placeholder", False) \
+                and self._input_var.get():
+            self._input_var.set("")
+            return
+        if self.on_interrupt:
+            threading.Thread(target=self.on_interrupt, daemon=True).start()
+        else:
+            self._cancel_task()
 
     def _shutdown(self) -> None:
         self.sound.stop_all()
@@ -1069,9 +1134,12 @@ class MiraUI:
         status = tk.Label(win, text="", bg=CARD, fg=RED, font=f(9))
         status.pack(pady=(6, 0))
 
+        old_voice = str(cfg.get("voice", "Aoede") or "Aoede")
+        old_name = str(cfg.get("assistant_name", "") or "")
+
         def save():
             name = name_entry.get().strip()
-            if name:
+            if name and name != old_name:
                 ok, err = try_set_assistant_name(name)
                 if not ok:
                     status.config(text=err)
@@ -1090,9 +1158,13 @@ class MiraUI:
             self._settings_win = None
             self._layout()
             self.write_log("SYS: Tənzimləmələr yadda saxlanıldı.")
-            if self.on_voice_change:
+            # A new session (and a fresh greeting) only when the voice or the
+            # name changed; saving anything else used to restart the chat.
+            if voice_var.get() != old_voice and self.on_voice_change:
                 threading.Thread(target=self.on_voice_change,
                                  args=(voice_var.get(),), daemon=True).start()
+            elif name and name != old_name and self.on_assistant_rename:
+                threading.Thread(target=self.on_assistant_rename, daemon=True).start()
 
         self._primary_button(win, "Yadda saxla", save).pack(pady=16)
 

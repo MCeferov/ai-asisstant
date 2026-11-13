@@ -126,6 +126,28 @@ def test_chat_list_titles_are_rows_with_a_timestamp():
     assert hits == ["ODC & Khaza..."], hits
 
 
+def test_a_longer_name_is_not_the_same_person():
+    # "Elnura" is a different contact, not "Elnur" with a suffix: suffixes are
+    # stripped from what the user said, never from a name on screen.
+    assert not m.name_match("Elnura", "Elnur")[0]
+    s = results("Elnur", (247, 420, "Elnur Huseynov"), (426, 420, "15:47"),
+                (247, 540, "Elnura"), (426, 540, "12:01"))
+    pick = m.pick_search_result(m.WHATSAPP, s, "Elnur")
+    assert pick.line is not None and pick.line.name == "Elnur Huseynov", pick
+
+
+def test_spoken_suffix_still_matches():
+    assert m.name_match("Elnur Mammadov", "Elnurə")[0]
+    assert m.name_match("Elnur Mammadov", "Elnura")[0], "dative of Elnur said aloud"
+
+
+def test_truncated_title_and_its_preview_are_one_person():
+    s = results("Elnur", (247, 420, "Elnur Hüs... Yesterday"), (247, 460, "Elnur Hüseynov is al..."))
+    pick = m.pick_search_result(m.WHATSAPP, s, "Elnur")
+    assert pick.line is not None and not pick.ambiguous, pick
+    assert m.name_match("Elnur Hüs...", "Elnur Hüseynov")[0]
+
+
 # ── header / composer ────────────────────────────────────────────────────────
 
 def test_search_box_is_not_part_of_the_header():

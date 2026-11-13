@@ -46,6 +46,7 @@ class ToolContext:
     log: Callable[[str], None] = lambda _m: None
     set_status: Callable[[str], None] = lambda _s: None
     ui: object | None = None
+    reminders: object | None = None        # services.reminders.ReminderService
 
     def step(self, label: str, detail: str = "") -> None:
         if self.task is not None:
@@ -135,20 +136,29 @@ class ToolRegistry:
         """
         tool = self.get(name)
         if tool is None:
-            return ToolResult.failure(f"Bilinməyən alət: {name}")
+            result = ToolResult.failure(f"Bilinməyən alət: {name}")
+        else:
+            result = self._run(tool, dict(args or {}), ctx)
+        # Every path ends the task — refusals and rejected confirmations too.
+        # Before, those returned early and the task card stayed on "running".
+        if ctx.task is not None:
+            if result.ok:
+                ctx.task.succeed(result.message)
+            else:
+                ctx.task.fail(result.message)
+        return result
 
-        args = dict(args or {})
-
+    def _run(self, tool: Tool, args: dict, ctx: ToolContext) -> ToolResult:
         if tool.rate_limit is not None:
             limit, window = tool.rate_limit
             now = time.monotonic()
-            recent = [t for t in self._calls.get(name, []) if now - t < window]
+            recent = [t for t in self._calls.get(tool.name, []) if now - t < window]
+            self._calls[tool.name] = recent
             if len(recent) >= limit:
                 return ToolResult.failure(
-                    f"{name} son {int(window)} saniyədə artıq {limit} dəfə çağırıldı.",
+                    f"{tool.name} son {int(window)} saniyədə artıq {limit} dəfə çağırıldı.",
                     "Təkrar etmə. Əlindəki nəticəni və ya bildiklərini istifadəçiyə de.",
                 )
-            self._calls[name] = recent + [now]
 
         if tool.steps and ctx.task is not None:
             ctx.task.set_steps(list(tool.steps))
@@ -157,6 +167,10 @@ class ToolRegistry:
         if gate is not None:
             return gate
 
+        if tool.rate_limit is not None:
+            # Counted only when it really runs: a call the user rejected is
+            # not a repeat.
+            self._calls[tool.name].append(time.monotonic())
         try:
             ctx.check_cancelled()
             result = tool.handler(args, ctx)
@@ -174,12 +188,6 @@ class ToolRegistry:
             # A handler that returns a bare string is treated as success, but
             # only because it had no way to signal otherwise.
             result = ToolResult.success(str(result))
-
-        if ctx.task is not None:
-            if result.ok:
-                ctx.task.succeed(result.message)
-            else:
-                ctx.task.fail(result.message)
         return result
 
     def _confirm_if_needed(self, tool: Tool, args: dict,

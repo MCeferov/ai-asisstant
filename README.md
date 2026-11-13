@@ -241,11 +241,23 @@ tests/               Təhlükəsizlik, dil və agent testləri
 ## Testlər
 
 ```cmd
-for %f in (tests\test_*.py) do py -3.12 %f
+py -3.12 tests\run_all.py
 ```
 
-`test_hand_gestures.py` və `test_messaging.py` kamera və WhatsApp olmadan,
-sintetik əl və OCR məlumatları ilə işləyir.
+Testlər kamera, mikrofon, WhatsApp və şəbəkə olmadan işləyir: sintetik əl
+pozaları, sintetik OCR qutuları, saxta Gemini sessiyası (`test_live_loop.py`)
+və müvəqqəti fayllar.
+
+## Xatırlatmalar, media, tarixçə
+
+- **Xatırlatmalar:** „10 dəqiqədən sonra xatırlat ki…“, „saat 18:30-da de ki…“,
+  „hansı xatırlatmalarım var?“, „xatırlatmanı ləğv et“. `memory/reminders.json`-da
+  saxlanılır; MIRA bağlı olanda vaxtı keçənlər növbəti açılışda deyilir.
+- **Media və səs:** „musiqini dayandır“, „növbəti mahnı“, „səsi artır“,
+  „səsi 30 et“, „səssiz et“ — Spotify, YouTube və digər oynadıcılarda işləyir.
+- **Söhbət tarixçəsi:** son söhbət açılışda göstərilir və yeni sessiyaya kontekst
+  kimi verilir (`memory/history.jsonl`, son 400 sətir). Söndürmək:
+  `config/api_keys.json` → `"save_history": false`; silmək: „söhbət tarixçəsini sil“.
 
 ---
 

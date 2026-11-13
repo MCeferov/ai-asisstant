@@ -31,8 +31,11 @@ def _str(args: dict, key: str, default: str = "") -> str:
 
 
 def _int(args: dict, key: str, default: int) -> int:
+    value = args.get(key)
+    if value is None or value == "":
+        return default
     try:
-        return int(args.get(key, default) or default)
+        return int(value)          # 0 is a value ("səsi 0 et"), not "missing"
     except (TypeError, ValueError):
         return default
 
@@ -599,6 +602,136 @@ def _youtube(args: dict, ctx: ToolContext) -> ToolResult:
     )
 
 
+# Windows changes the master volume by 2 % per volume key press.
+VOLUME_STEP = 2
+
+MEDIA_ACTIONS = {
+    "play_pause": "media_play_pause", "next": "media_next", "previous": "media_prev",
+    "stop": "media_stop", "mute": "volume_mute",
+}
+
+
+@registry.tool(
+    name="media_control",
+    description=(
+        "Musiqi/video və səs idarəsi (Spotify, YouTube və s. hamısında işləyir): "
+        "play_pause (dayandır/davam), next, previous, stop, mute (səssiz/geri), "
+        "volume_up / volume_down (amount = faiz, default 10), set_volume (level = 0–100). "
+        "'Musiqini dayandır', 'növbəti mahnı', 'səsi artır', 'səsi 30 et' kimi istəklər üçün."
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "action": {"type": "string", "enum": [
+                "play_pause", "next", "previous", "stop", "mute",
+                "volume_up", "volume_down", "set_volume"]},
+            "amount": {"type": "integer", "description": "volume_up/down üçün faiz"},
+            "level": {"type": "integer", "description": "set_volume üçün 0–100"},
+        },
+        "required": ["action"],
+    },
+    rate_limit=(12, 10.0),
+)
+def _media_control(args: dict, ctx: ToolContext) -> ToolResult:
+    action = _str(args, "action")
+    if action in MEDIA_ACTIONS:
+        C.press_key(MEDIA_ACTIONS[action])
+        said = {"play_pause": "Oynatma dayandırıldı / davam etdirildi.", "next": "Növbəti.",
+                "previous": "Əvvəlki.", "stop": "Dayandırıldı.", "mute": "Səs açıldı / bağlandı."}
+        return ToolResult.success(said[action])
+    if action in ("volume_up", "volume_down"):
+        amount = max(VOLUME_STEP, min(100, _int(args, "amount", 10)))
+        C.press_key(action, presses=amount // VOLUME_STEP)
+        return ToolResult.success(f"Səs {amount}% {'artırıldı' if action == 'volume_up' else 'azaldıldı'}.")
+    if action == "set_volume":
+        level = _int(args, "level", -1)
+        if not 0 <= level <= 100:
+            return ToolResult.failure("Səs səviyyəsi 0 ilə 100 arasında olmalıdır.")
+        # No volume-reading API without a new dependency: go to 0, then up to
+        # the target. Exact, because each press is a fixed 2 % step.
+        C.press_key("volume_down", presses=100 // VOLUME_STEP)
+        if level:
+            C.press_key("volume_up", presses=round(level / VOLUME_STEP))
+        return ToolResult.success(f"Səs {level}% edildi.")
+    return ToolResult.failure(f"Naməlum əmr: {action}")
+
+
+# ── Reminders ────────────────────────────────────────────────────────────────
+
+def _reminders(ctx: ToolContext):
+    return ctx.reminders
+
+
+@registry.tool(
+    name="set_reminder",
+    description=(
+        "Xatırlatma və ya taymer qurur. Ya in_minutes ('10 dəqiqədən sonra', 'yarım saata' = 30), "
+        "ya da at ('18:30', 'saat 8-də' = '08:00' və ya '20:00' — kontekstə görə) ver. "
+        "Vaxtı çatanda MIRA səslə xatırladır. Proqram bağlı olsa, açılanda deyir."
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "text": {"type": "string", "description": "Nəyi xatırlatmaq"},
+            "in_minutes": {"type": "number"},
+            "at": {"type": "string", "description": "HH:MM (24 saat)"},
+        },
+        "required": ["text"],
+    },
+)
+def _set_reminder(args: dict, ctx: ToolContext) -> ToolResult:
+    from services.reminders import describe, due_time
+
+    service = _reminders(ctx)
+    if service is None:
+        return ToolResult.failure("Xatırlatma xidməti əlçatan deyil.")
+    minutes = args.get("in_minutes")
+    at = _str(args, "at")
+    if minutes in (None, "") and not at:
+        return ToolResult.failure("Nə vaxt xatırladım? Dəqiqə və ya saat lazımdır.")
+    try:
+        due = due_time(in_minutes=float(minutes) if minutes not in (None, "") else None, at=at)
+        reminder = service.add(_str(args, "text"), due)
+    except (TypeError, ValueError) as exc:
+        return ToolResult.failure(str(exc))
+    return ToolResult.success(f"Xatırlatma quruldu: {describe(reminder.due)} — {reminder.text}.")
+
+
+@registry.tool(
+    name="list_reminders",
+    description="Qurulmuş xatırlatmaları sadalayır.",
+    parameters={"type": "object", "properties": {}},
+)
+def _list_reminders(args: dict, ctx: ToolContext) -> ToolResult:
+    from services.reminders import describe
+
+    service = _reminders(ctx)
+    items = service.pending() if service is not None else []
+    if not items:
+        return ToolResult.success("Heç bir xatırlatma yoxdur.")
+    return ToolResult.success("Xatırlatmalar:\n" + "\n".join(
+        f"• {describe(r.due)} — {r.text}" for r in items))
+
+
+@registry.tool(
+    name="cancel_reminder",
+    description="Xatırlatmanı ləğv edir: mətnin bir hissəsi ilə və ya 'all' (hamısı).",
+    parameters={
+        "type": "object",
+        "properties": {"query": {"type": "string"}},
+        "required": ["query"],
+    },
+)
+def _cancel_reminder(args: dict, ctx: ToolContext) -> ToolResult:
+    service = _reminders(ctx)
+    if service is None:
+        return ToolResult.failure("Xatırlatma xidməti əlçatan deyil.")
+    gone = service.cancel(_str(args, "query"))
+    if not gone:
+        return ToolResult.failure("Belə xatırlatma tapılmadı.")
+    return ToolResult.success("Ləğv edildi: " + "; ".join(r.text for r in gone))
+
+
 # ── Memory ───────────────────────────────────────────────────────────────────
 
 @registry.tool(
@@ -645,14 +778,33 @@ def _delete_memory(args: dict, ctx: ToolContext) -> ToolResult:
     )
 
 
+@registry.tool(
+    name="clear_history",
+    description="Saxlanılmış söhbət tarixçəsini silir (yaddaşdakı faktlara toxunmur).",
+    parameters={"type": "object", "properties": {}},
+    permission=Permission.SENSITIVE,
+    confirm_summary=lambda a: "Söhbət tarixçəsi silinsin?",
+)
+def _clear_history(args: dict, ctx: ToolContext) -> ToolResult:
+    from services.history import History
+
+    History().clear()
+    return ToolResult.success("Söhbət tarixçəsi silindi.")
+
+
 # ── UI ───────────────────────────────────────────────────────────────────────
 
 def _ui_call(ctx: ToolContext, method: str) -> ToolResult:
     ui = ctx.ui
     if ui is None or not hasattr(ui, method):
         return ToolResult.failure("Bu funksiya əlçatan deyil.")
-    message = ui.call_on_ui_thread(getattr(ui, method))
-    return ToolResult.success(str(message))
+    outcome = ui.call_on_ui_thread(getattr(ui, method))
+    # UI methods answer (ok, message); a bare string means the call itself
+    # failed (UI timeout or exception) and is reported as such.
+    if isinstance(outcome, tuple) and len(outcome) == 2:
+        ok, message = outcome
+        return ToolResult(bool(ok), str(message))
+    return ToolResult.failure(str(outcome))
 
 
 @registry.tool(

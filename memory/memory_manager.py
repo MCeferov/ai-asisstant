@@ -1,33 +1,75 @@
+"""Long-term memory (memory/memory.json): facts, lessons, learned contacts.
+
+Durability matters more than speed here — this file is what MIRA has learned
+about the user. Writes are atomic (temp file + os.replace) and serialised by a
+lock, and the previous good version is kept as memory.json.bak. A load that
+hits an unreadable file falls back to that backup instead of returning {} —
+which the next save would then have written over everything (measured: one
+interrupted write followed by one remembered contact wiped the name and all
+lessons).
+"""
 
 import json
+import logging
+import os
 import re
+import threading
 import unicodedata
 from pathlib import Path
 
 BASE_DIR    = Path(__file__).resolve().parent.parent
 MEMORY_FILE = BASE_DIR / "memory" / "memory.json"
 
+log = logging.getLogger("mira.memory")
+_lock = threading.RLock()
+
+
+def _backup_path() -> Path:
+    return MEMORY_FILE.with_suffix(".json.bak")
+
+
+def _read(path: Path) -> dict | None:
+    """Parsed JSON object, or None if missing/unreadable."""
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else None
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as exc:
+        log.warning("memory file %s unreadable: %s", path.name, exc)
+        return None
+
 
 def load_memory() -> dict:
-    try:
-        if MEMORY_FILE.exists():
-            with open(MEMORY_FILE, "r", encoding="utf-8") as f:
-                return json.load(f)
-    except Exception:
-        pass
-    return {}
+    with _lock:
+        data = _read(MEMORY_FILE)
+        if data is not None:
+            return data
+        backup = _read(_backup_path())
+        if backup is not None and MEMORY_FILE.exists():
+            log.warning("memory.json is damaged — using the last good copy")
+        return backup or {}
 
 
 def update_memory(data: dict):
-    mem = load_memory()
-    _deep_merge(mem, data)
-    _write_memory(mem)
+    with _lock:
+        mem = load_memory()
+        _deep_merge(mem, data)
+        _write_memory(mem)
 
 
 def _write_memory(mem: dict):
-    MEMORY_FILE.parent.mkdir(parents=True, exist_ok=True)
-    with open(MEMORY_FILE, "w", encoding="utf-8") as f:
-        json.dump(mem, f, indent=2, ensure_ascii=False)
+    with _lock:
+        MEMORY_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = MEMORY_FILE.with_suffix(".json.tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(mem, f, indent=2, ensure_ascii=False)
+            f.flush()
+            os.fsync(f.fileno())
+        if _read(MEMORY_FILE) is not None:
+            os.replace(MEMORY_FILE, _backup_path())      # keep the last good version
+        os.replace(tmp, MEMORY_FILE)
 
 
 def _deep_merge(base: dict, update: dict):

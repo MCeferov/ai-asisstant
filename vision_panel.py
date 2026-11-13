@@ -267,6 +267,9 @@ class VisionPanel:
             return
         self._floating = FloatingVision(self.ui.root, self.renderer, on_dock=self.dock_back,
                                         on_close=self._on_close)
+        # Collapsed mode switched rendering off; the floating view needs it.
+        if self._hand is not None:
+            self._hand.renderer = self.renderer
         self.ui._layout()
 
     def dock_back(self) -> None:

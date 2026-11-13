@@ -70,6 +70,7 @@ DEFAULT_CONFIG = {
     "live_model": "models/gemini-3.8-live",
     # Requires a paid Gemini plan (free-tier quota for it is zero).
     "live_google_search": False,
+    "save_history": True,
     # Agent behaviour
     "confirm_sensitive_actions": True,
     "wake_phrases_enabled": True,

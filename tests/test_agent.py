@@ -198,6 +198,41 @@ def test_real_registry_permissions_are_sane():
     assert not safe & {"send_message", "steam_uninstall_game", "run_system_command"}
 
 
+def test_every_outcome_ends_the_task():
+    """Refusals, unknown tools and rejected confirmations used to leave the task
+    RUNNING, so the UI card stayed on "Dayandır" forever."""
+    for name, reg, broker_answer in (
+        ("unknown", ToolRegistry(), None),
+        ("act", _registry_with(Permission.SENSITIVE), False),
+    ):
+        task = Task("t", [])
+        broker = ConfirmationBroker()
+        if broker_answer is not None:
+            threading.Timer(0.05, lambda b=broker: b.resolve(broker_answer)).start()
+        result = reg.execute(name, {}, ToolContext(task=task, confirmations=broker))
+        assert not result.ok
+        assert task.snapshot().status is TaskStatus.FAILED, (name, task.snapshot().status)
+
+
+def test_late_success_does_not_overwrite_a_failure():
+    task = Task("t", ["a"])
+    task.fail("vaxt bitdi")
+    task.succeed("gec gələn nəticə")
+    assert task.snapshot().status is TaskStatus.FAILED
+
+
+def test_rejected_calls_do_not_count_toward_the_rate_limit():
+    reg = ToolRegistry()
+    reg.add(Tool(name="send", description="", parameters={"type": "object"},
+                 handler=lambda a, c: ToolResult.success("ok"), permission=Permission.SENSITIVE,
+                 confirm_summary=lambda a: "?", rate_limit=(1, 30.0)))
+    broker = ConfirmationBroker()
+    threading.Timer(0.05, lambda: broker.resolve(False)).start()
+    assert not reg.execute("send", {}, ToolContext(confirmations=broker)).ok
+    threading.Timer(0.05, lambda: broker.resolve(True)).start()
+    assert reg.execute("send", {}, ToolContext(confirmations=broker)).ok, "rejection counted as a call"
+
+
 def test_rate_limited_tool_refuses_the_loop_and_says_why():
     reg = ToolRegistry()
     calls = []

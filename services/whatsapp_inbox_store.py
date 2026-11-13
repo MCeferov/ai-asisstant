@@ -43,6 +43,16 @@ def record_inbox_message(
         full_text=full_clean,
     )
     with _lock:
+        # The same toast is read again on every inbox query and by the live
+        # watcher; it is one message, identified by sender, text and its own
+        # arrival time — not by when it happened to be read.
+        if received_at is not None and any(
+            m.sender.casefold() == entry.sender.casefold()
+            and m.preview.casefold() == entry.preview.casefold()
+            and abs(m.received_at - entry.received_at) < 2.0
+            for m in _store
+        ):
+            return
         if _store:
             last = _store[-1]
             if (
