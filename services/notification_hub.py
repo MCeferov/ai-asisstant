@@ -1,5 +1,10 @@
-"""
-Windows bildirim merkezi — tek asyncio dongusu, WhatsApp + diger uygulamalar.
+"""Windows notification centre watcher — WhatsApp and other apps.
+
+Unpackaged desktop apps cannot subscribe to NotificationChanged, so this polls.
+Each poll only lists notification ids; a notification's content is read
+(several WinRT calls each) once, when its id first appears. Re-parsing every
+toast on every poll used to re-add the same WhatsApp messages to the inbox
+each second, stamped with the poll time instead of the arrival time.
 """
 
 from __future__ import annotations
@@ -78,6 +83,13 @@ def _should_ignore_app(app_name: str) -> bool:
     return any(part in low for part in _IGNORE_APP_FRAGMENTS)
 
 
+def _created_at(notification) -> float | None:
+    try:
+        return notification.creation_time.timestamp()
+    except (AttributeError, OSError, ValueError):
+        return None
+
+
 def _parse_whatsapp(notification) -> tuple[str, str] | None:
     app_name = _app_display_name(notification)
     if "whatsapp" not in app_name.casefold():
@@ -124,7 +136,7 @@ class NotificationHub:
         self._running = False
         self._thread: threading.Thread | None = None
         self._recent_keys: deque[tuple[str, float]] = deque(maxlen=200)
-        self._known_ids: dict[int, str] = {}
+        self._known_ids: set[int] = set()
 
     def start(self):
         if self._running or not HAS_WIN_NOTIFICATIONS or not _notifications_enabled():
@@ -158,8 +170,9 @@ class NotificationHub:
         self._recent_keys.append((key_cf, now))
         return True
 
-    def _handle_whatsapp(self, sender: str, preview: str, *, announce: bool):
-        record_inbox_message(sender, preview, full_text=preview)
+    def _handle_whatsapp(self, sender: str, preview: str, *, announce: bool,
+                         received_at: float | None = None):
+        record_inbox_message(sender, preview, full_text=preview, received_at=received_at)
         if not announce or not self._on_whatsapp:
             return
         key = f"wa:{sender}\n{preview}"
@@ -187,28 +200,21 @@ class NotificationHub:
         for note in notes or []:
             note_id = int(note.id)
             active_ids.add(note_id)
+            if note_id in self._known_ids:
+                continue
+            self._known_ids.add(note_id)
 
             wa = _parse_whatsapp(note)
-            gen = _parse_generic(note) if not wa else None
-
-            fingerprint = ""
             if wa:
-                fingerprint = f"wa:{wa[0]}\n{wa[1]}".casefold()
-            elif gen:
-                fingerprint = f"gen:{gen[0]}\n{gen[1]}\n{gen[2]}".casefold()
+                self._handle_whatsapp(wa[0], wa[1], announce=announce,
+                                      received_at=_created_at(note))
+                continue
+            gen = _parse_generic(note)
+            if gen:
+                self._handle_generic(gen[0], gen[1], gen[2], announce=announce)
 
-            previous = self._known_ids.get(note_id)
-            is_new = bool(fingerprint) and previous != fingerprint
-            self._known_ids[note_id] = fingerprint
-
-            if wa:
-                self._handle_whatsapp(wa[0], wa[1], announce=announce and is_new)
-            elif gen:
-                self._handle_generic(gen[0], gen[1], gen[2], announce=announce and is_new)
-
-        for stale_id in list(self._known_ids.keys()):
-            if stale_id not in active_ids:
-                self._known_ids.pop(stale_id, None)
+        # Forget dismissed notifications so the set does not grow forever.
+        self._known_ids &= active_ids
 
     async def _async_main(self):
         listener = UserNotificationListener.current

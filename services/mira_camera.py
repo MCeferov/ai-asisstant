@@ -1,359 +1,242 @@
-"""MIRA webcam — OpenCV capture, diagnostik, cihaz tarama."""
+"""Webcam capture on a background thread.
+
+Two measured problems shaped this module:
+
+* Probing every device index on start took ~15 s (each missing index costs
+  seconds in DirectShow + the MSMF fallback). The configured index is now
+  opened directly; other indices are probed only if it fails.
+* Many webcams deliver 1280×720 at 1–10 FPS over DirectShow but 640×480 at a
+  steady 30 FPS. Hand tracking needs frame *rate*, not resolution (the model
+  downscales anyway), so 640×480 is the default and is opened first.
+"""
 
 from __future__ import annotations
 
 import logging
 import threading
 import time
-import traceback
 
 logger = logging.getLogger("mira.camera")
 
 try:
     import cv2  # type: ignore[reportMissingImports]
-    import numpy as np  # type: ignore[reportMissingImports]
     HAS_CV2 = True
 except ImportError:
     HAS_CV2 = False
     cv2 = None  # type: ignore
-    np = None  # type: ignore
 
-try:
-    from PIL import Image
-except ImportError:
-    Image = None  # type: ignore
-
-# Genis aci / el takibi icin yuksek cozunurluk dene (desteklenmeyenlerde duser)
-_RESOLUTION_PRESETS: tuple[tuple[int, int], ...] = (
-    (1280, 720),
-    (960, 540),
-    (800, 600),
-    (640, 480),
-)
+_FALLBACK_RESOLUTIONS: tuple[tuple[int, int], ...] = ((640, 480), (960, 540), (1280, 720))
 
 
-def _preferred_resolution() -> tuple[int, int]:
-    try:
-        from app_config import get_app_config_value
-    except ImportError:
-        get_app_config_value = lambda _k, d=None: d  # type: ignore
-
-    w = int(get_app_config_value("camera_capture_width", 1280) or 1280)
-    h = int(get_app_config_value("camera_capture_height", 720) or 720)
-    if w >= 640 and h >= 480:
-        return w, h
-    return 1280, 720
+def camera_available() -> bool:
+    return HAS_CV2
 
 
-def _resolution_try_order() -> list[tuple[int, int]]:
-    pref = _preferred_resolution()
-    order: list[tuple[int, int]] = [pref]
-    for res in _RESOLUTION_PRESETS:
-        if res not in order:
-            order.append(res)
-    return order
+def _is_black(frame, threshold: float = 12.0) -> bool:
+    return frame is None or frame.size == 0 or float(frame.mean()) < threshold
 
 
-def _is_black_frame(bgr, threshold: float = 12.0) -> bool:
-    if bgr is None or bgr.size == 0:
-        return True
-    return float(bgr.mean()) < threshold
-
-
-def _open_capture(index: int):
-    if not HAS_CV2:
-        return None
+def _open(index: int):
     cap = cv2.VideoCapture(index, cv2.CAP_DSHOW)
-    if not cap.isOpened():
-        cap.release()
-        cap = cv2.VideoCapture(index)
-    return cap if cap.isOpened() else None
-
-
-def _configure_capture(cap, width: int, height: int) -> tuple[int, int]:
-    cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
-    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
-    cap.set(cv2.CAP_PROP_FPS, 30)
-    cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-    try:
-        cap.set(cv2.CAP_PROP_AUTOFOCUS, 1)
-    except Exception:
-        pass
-    aw = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or width)
-    ah = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or height)
-    return aw, ah
-
-
-def _read_valid_frame(cap, *, max_tries: int = 12, sleep_s: float = 0.025):
-    for _ in range(max_tries):
-        ok, frame = cap.read()
-        if ok and frame is not None and not _is_black_frame(frame):
-            return frame
-        time.sleep(sleep_s)
+    if cap.isOpened():
+        return cap
+    cap.release()
+    cap = cv2.VideoCapture(index)
+    if cap.isOpened():
+        return cap
+    cap.release()
     return None
 
 
-def probe_webcam_indices(max_index: int = 5, warmup_reads: int = 6) -> list[int]:
-    """Calisan webcam indekslerini tara."""
-    if not HAS_CV2:
-        return []
-    working: list[int] = []
-    print("[MIRA/camera] Webcam taramasi basliyor...")
+def _measure(cap, width: int, height: int, frames: int = 8) -> tuple[float, object]:
+    """Apply a resolution and return (fps, last good frame).
+
+    Every cap.set() rebuilds the DirectShow graph (~1.5 s each, measured), so
+    only the size is touched, and only when it differs. FOURCC/FPS/buffer
+    settings were dropped: they cost seconds and changed nothing measurable.
+    """
+    if (int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))) \
+            != (width, height):
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
+    good = None
+    for _ in range(3):                      # first frames after a mode switch are stale
+        cap.read()
+    t0 = time.perf_counter()
+    count = 0
+    for _ in range(frames):
+        ok, frame = cap.read()
+        if ok and not _is_black(frame):
+            good = frame
+            count += 1
+        if time.perf_counter() - t0 > 0.8:   # a 1 FPS mode is already disqualified
+            break
+    elapsed = time.perf_counter() - t0
+    return (count / elapsed if elapsed > 0 else 0.0), good
+
+
+def probe_webcam_indices(max_index: int = 4) -> list[int]:
+    """Indices that open and deliver a non-black frame. Slow — diagnostics only."""
+    found = []
     for idx in range(max_index):
-        cap = None
+        cap = _open(idx)
+        if cap is None:
+            continue
         try:
-            cap = _open_capture(idx)
-            if cap is None:
-                print(f"[MIRA/camera]   index {idx}: acilamadi")
-                continue
-            w, h = _resolution_try_order()[0]
-            _configure_capture(cap, w, h)
-            frame = _read_valid_frame(cap, max_tries=warmup_reads)
-            if frame is not None:
-                fh, fw = frame.shape[:2]
-                print(f"[MIRA/camera]   index {idx}: OK ({fw}x{fh})")
-                working.append(idx)
-            else:
-                print(f"[MIRA/camera]   index {idx}: siyah/bos kare")
-        except Exception as exc:
-            print(f"[MIRA/camera]   index {idx}: hata — {exc}")
+            ok, frame = cap.read()
+            if ok and not _is_black(frame):
+                found.append(idx)
         finally:
-            if cap is not None:
-                try:
-                    cap.release()
-                except Exception:
-                    pass
-    print(f"[MIRA/camera] Bulunan indeksler: {working or 'yok'}")
-    return working
-
-
-def find_best_device(preferred: int = 0, max_index: int = 5) -> int:
-    found = probe_webcam_indices(max_index=max_index)
-    if preferred in found:
-        return preferred
-    if found:
-        return found[0]
-    return preferred
+            cap.release()
+    return found
 
 
 class MiraCamera:
-    """Arka planda kare yakalar."""
-
-    def __init__(self, device_index: int = 0, *, auto_probe: bool = True):
+    def __init__(self, device_index: int = 0):
         self._requested_index = device_index
-        self._device_index = device_index
-        self._auto_probe = auto_probe
+        self.device_index = device_index
         self._cap = None
-        self._running = False
-        self._lock = threading.Lock()
-        self._latest_bgr = None
         self._thread: threading.Thread | None = None
-        self._last_error = ""
-        self._frames_read = 0
-        self._frames_failed = 0
-        self._black_frames = 0
-        self._last_ok_time = 0.0
-        self._actual_w = 0
-        self._actual_h = 0
-        self._warmup_ready = threading.Event()
-
-    @property
-    def last_error(self) -> str:
-        return self._last_error
-
-    @property
-    def device_index(self) -> int:
-        return self._device_index
+        self._running = threading.Event()
+        self._lock = threading.Lock()
+        self._frame = None
+        self._seq = 0
+        self.resolution = (0, 0)
+        self.last_error = ""
 
     def is_running(self) -> bool:
-        return self._running
-
-    def is_ready(self) -> bool:
-        return self._running and self._warmup_ready.is_set()
-
-    def wait_ready(self, timeout: float = 8.0) -> bool:
-        return self._warmup_ready.wait(timeout)
-
-    def get_stats(self) -> dict:
-        with self._lock:
-            has_frame = self._latest_bgr is not None
-            black = _is_black_frame(self._latest_bgr) if has_frame else True
-        return {
-            "running": self._running,
-            "ready": self.is_ready(),
-            "device_index": self._device_index,
-            "requested_index": self._requested_index,
-            "resolution": f"{self._actual_w}x{self._actual_h}",
-            "frames_read": self._frames_read,
-            "frames_failed": self._frames_failed,
-            "black_frames": self._black_frames,
-            "has_frame": has_frame,
-            "is_black": black,
-            "last_error": self._last_error,
-            "last_ok_age_ms": (time.time() - self._last_ok_time) * 1000 if self._last_ok_time else -1,
-        }
+        return self._running.is_set()
 
     def start(self) -> tuple[bool, str]:
+        """Blocking (≈0.5–2 s). Call it off the UI thread."""
         if not HAS_CV2:
-            self._last_error = "opencv-python kurulu degil"
-            return False, self._last_error
-        if self._running:
-            self._warmup_ready.set()
+            self.last_error = "opencv-python quraşdırılmayıb"
+            return False, self.last_error
+        if self.is_running():
             return True, ""
 
-        self._warmup_ready.clear()
-
-        if self._auto_probe:
-            self._device_index = find_best_device(self._requested_index)
-        else:
-            self._device_index = self._requested_index
-
-        print(
-            f"[MIRA/camera] Aciliyor: index={self._device_index} "
-            f"(istenen={self._requested_index})"
-        )
-
-        cap = _open_capture(self._device_index)
+        cap = _open(self._requested_index)
+        index = self._requested_index
         if cap is None:
-            self._last_error = (
-                f"Kamera acilamadi (index={self._device_index}). "
-                "Baska uygulama kullaniyor olabilir."
-            )
-            print(f"[MIRA/camera] FAIL: {self._last_error}")
-            return False, self._last_error
+            others = [i for i in probe_webcam_indices() if i != self._requested_index]
+            if others:
+                index, cap = others[0], _open(others[0])
+        if cap is None:
+            self.last_error = "Kamera açılmadı — başqa proqram istifadə edə bilər."
+            return False, self.last_error
 
-        best_frame = None
-        best_wh = (0, 0)
-        for w, h in _resolution_try_order():
-            aw, ah = _configure_capture(cap, w, h)
-            frame = _read_valid_frame(cap, max_tries=10)
+        # First size that delivers frames wins. Hunting for a faster size cost
+        # 10–20 s in a dim room (measured): exposure, not size, limits the
+        # frame rate there, and larger sizes are never faster.
+        best = (0.0, None, (0, 0))
+        for width, height in self._resolution_order():
+            fps, frame = _measure(cap, width, height)
             if frame is not None:
-                best_frame = frame
-                best_wh = (aw, ah)
-                fh, fw = frame.shape[:2]
-                if fw >= w * 0.85 and fh >= h * 0.85:
-                    break
+                best = (fps, frame, (frame.shape[1], frame.shape[0]))
+                break
 
-        if best_frame is None:
-            self._last_error = "Kamera acildi ama goruntu gelmiyor (siyah/bos)."
-            print(f"[MIRA/camera] WARN: {self._last_error}")
+        fps, frame, size = best
+        if frame is None:
             cap.release()
-            return False, self._last_error
+            self.last_error = "Kamera açıldı, amma görüntü gəlmir (qara kadr)."
+            return False, self.last_error
 
-        self._actual_w, self._actual_h = best_wh
-        fh, fw = best_frame.shape[:2]
-        print(f"[MIRA/camera] Cozunurluk: {fw}x{fh} (istenen {self._actual_w}x{self._actual_h})")
-
+        logger.info("camera index=%d %dx%d ~%.0f FPS", index, size[0], size[1], fps)
+        self.device_index, self.resolution, self._cap = index, size, cap
         with self._lock:
-            self._latest_bgr = best_frame
-        self._last_ok_time = time.time()
-        self._warmup_ready.set()
-
-        self._cap = cap
-        self._running = True
-        self._frames_read = 0
-        self._frames_failed = 0
-        self._black_frames = 0
-        self._thread = threading.Thread(
-            target=self._capture_loop,
-            daemon=True,
-            name="mira-camera-capture",
-        )
+            self._frame, self._seq = frame, 1
+        self._running.set()
+        self._thread = threading.Thread(target=self._capture_loop, daemon=True,
+                                        name="mira-camera")
         self._thread.start()
-        self._last_error = ""
-        print("[MIRA/camera] Capture thread basladi.")
+        self.last_error = ""
         return True, ""
 
+    def _resolution_order(self) -> list[tuple[int, int]]:
+        from app_config import get_app_config_value
+
+        try:
+            pref = (int(get_app_config_value("camera_capture_width", 640)),
+                    int(get_app_config_value("camera_capture_height", 480)))
+        except (TypeError, ValueError):
+            pref = (640, 480)
+        return [pref] + [r for r in _FALLBACK_RESOLUTIONS if r != pref]
+
     def stop(self) -> None:
-        print("[MIRA/camera] Durduruluyor...")
-        self._running = False
-        self._warmup_ready.clear()
+        self._running.clear()
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=2.0)
         self._thread = None
         if self._cap is not None:
-            try:
-                self._cap.release()
-            except Exception:
-                traceback.print_exc()
+            self._cap.release()
             self._cap = None
         with self._lock:
-            self._latest_bgr = None
-        print("[MIRA/camera] Durduruldu.")
+            self._frame = None
 
-    def get_bgr_frame(self, *, mirror: bool = True):
-        if not self._running:
-            return None
+    def latest_frame(self, *, mirror: bool = True) -> tuple[int, object]:
+        """(sequence number, BGR frame). The sequence lets consumers skip frames
+        they have already processed. The returned array is always a new copy."""
         with self._lock:
-            frame = self._latest_bgr
+            seq, frame = self._seq, self._frame
         if frame is None:
-            return None
-        if mirror:
-            frame = cv2.flip(frame, 1)
-        return frame.copy()
-
-    def get_pil_frame(
-        self,
-        *,
-        mirror: bool = True,
-        max_size: int = 720,
-        fit_scale: float = 1.0,
-        bgr_source=None,
-    ):
-        if Image is None:
-            return None
-        if bgr_source is not None:
-            frame = bgr_source
-        else:
-            if not self._running:
-                return None
-            with self._lock:
-                frame = self._latest_bgr
-            if frame is None:
-                return None
-            if mirror:
-                frame = cv2.flip(frame, 1)
-
-        h, w = frame.shape[:2]
-        fit_scale = max(0.5, min(1.0, float(fit_scale)))
-        target_max = max(160, int(max_size * fit_scale))
-        if max(h, w) > target_max:
-            scale = target_max / max(h, w)
-            frame = cv2.resize(
-                frame,
-                (int(w * scale), int(h * scale)),
-                interpolation=cv2.INTER_AREA,
-            )
-        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        return Image.fromarray(rgb)
+            return seq, None
+        return seq, (cv2.flip(frame, 1) if mirror else frame.copy())
 
     def _capture_loop(self) -> None:
-        while self._running and self._cap is not None:
-            try:
-                ok, frame = self._cap.read()
-                if not ok or frame is None:
-                    self._frames_failed += 1
-                    if self._frames_failed % 50 == 1:
-                        logger.warning("Kamera read basarisiz (toplam=%d)", self._frames_failed)
-                    continue
-                self._frames_read += 1
-                if _is_black_frame(frame):
-                    self._black_frames += 1
-                with self._lock:
-                    self._latest_bgr = frame
-                self._last_ok_time = time.time()
-            except Exception:
-                logger.error("Capture loop hatasi:")
-                traceback.print_exc()
-            time.sleep(0.001)
+        failures = 0
+        while self._running.is_set():
+            ok, frame = self._cap.read()       # blocks until the next frame
+            if not ok or frame is None:
+                failures += 1
+                if failures % 30 == 1:
+                    logger.warning("camera read failed (%d)", failures)
+                time.sleep(0.01)
+                continue
+            with self._lock:
+                self._frame = frame
+                self._seq += 1
 
 
-def camera_available() -> bool:
-    return HAS_CV2 and Image is not None
+def grab_jpeg_frames(camera: "MiraCamera | None", count: int = 3, gap: float = 0.3,
+                     max_side: int = 768) -> list[bytes]:
+    """A few recent frames as JPEG, for the model to look at.
+
+    Uses the open camera if there is one, otherwise opens one just for this.
+    Frames are NOT mirrored: a mirrored shirt reads "SADIDA".
+    """
+    own = camera is None or not camera.is_running()
+    if own:
+        from app_config import get_app_config_value
+
+        camera = MiraCamera(int(get_app_config_value("camera_device_index", 0) or 0))
+        ok, _err = camera.start()
+        if not ok:
+            return []
+    frames: list[bytes] = []
+    last_seq = -1
+    try:
+        deadline = time.monotonic() + count * gap + 2.0
+        while len(frames) < count and time.monotonic() < deadline:
+            seq, frame = camera.latest_frame(mirror=False)
+            if frame is None or seq == last_seq or _is_black(frame):
+                time.sleep(0.03)
+                continue
+            last_seq = seq
+            h, w = frame.shape[:2]
+            scale = max_side / max(h, w)
+            if scale < 1:
+                frame = cv2.resize(frame, (int(w * scale), int(h * scale)),
+                                   interpolation=cv2.INTER_AREA)
+            ok, jpeg = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 80])
+            if ok:
+                frames.append(jpeg.tobytes())
+            time.sleep(gap)
+    finally:
+        if own:
+            camera.stop()
+    return frames
 
 
 def log_camera_startup() -> None:
-    print("[MIRA/camera] opencv:", "OK" if HAS_CV2 else "EKSIK")
-    print("[MIRA/camera] Pillow:", "OK" if Image else "EKSIK")
-    if HAS_CV2:
-        probe_webcam_indices(max_index=4)
+    logger.info("camera: opencv=%s, working indices=%s", HAS_CV2,
+                probe_webcam_indices() if HAS_CV2 else [])

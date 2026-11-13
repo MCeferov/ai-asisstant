@@ -1,14 +1,22 @@
-# JARVIS Windows — Gerekli paketler
+# MIRA — Windows desktop AI assistant
+
+# Gemini Live (voice + tools)
 google-genai
-SpeechRecognition
+
+# Audio I/O
 pyaudio
-psutil
+
+# Windows automation
+uiautomation          # accessibility tree (UI Automation) — app control
+mss                   # fast screen capture
+winsdk                # Windows toast notifications + offline OCR engine
+psutil                # process and system state
+
+# Imaging / vision
 Pillow
+opencv-python         # webcam
+mediapipe             # hand tracking (optional feature)
+
+# Misc
 requests
 pyperclip
-mss
-pyautogui
-pyperclip
-winsdk
-opencv-python
-mediapipe

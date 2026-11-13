@@ -4,11 +4,9 @@ Uygulama açma — Windows için os.startfile / start komutu ile çalışır.
 
 from __future__ import annotations
 
-import ctypes
 import os
 import shutil
 import subprocess
-import time
 import webbrowser
 from pathlib import Path
 
@@ -74,25 +72,6 @@ APP_ALIASES = {
 URI_SCHEMES = {
     "ms-settings:", "ms-photos:", "bingmaps:", "outlookmail:",
     "outlookcal:", "ms-windows-store:", "mswindowsmusic:",
-}
-
-# Kapatma — exe adlari (taskkill icin)
-APP_PROCESS_NAMES: dict[str, list[str]] = {
-    "whatsapp": ["WhatsApp.exe"],
-    "chrome": ["chrome.exe"],
-    "msedge": ["msedge.exe"],
-    "firefox": ["firefox.exe"],
-    "spotify": ["Spotify.exe"],
-    "discord": ["Discord.exe"],
-    "slack": ["slack.exe"],
-    "telegram": ["Telegram.exe"],
-    "zoom": ["Zoom.exe"],
-    "code": ["Code.exe"],
-    "notepad": ["notepad.exe"],
-    "calc": ["CalculatorApp.exe", "calc.exe"],
-    "terminal": ["WindowsTerminal.exe", "cmd.exe", "powershell.exe"],
-    "cmd": ["cmd.exe"],
-    "powershell": ["powershell.exe", "WindowsTerminal.exe"],
 }
 
 _WHATSAPP_MARKERS = frozenset(
@@ -268,88 +247,3 @@ def open_app(app_name: str) -> str:
     return _launch_resolved_target(resolved, label=app_name)
 
 
-def _find_window_hwnd_for_close(title_part: str) -> int:
-    matches: list[tuple[int, str, int]] = []
-    needle = (title_part or "").casefold()
-
-    @ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
-    def enum_proc(hwnd, _):
-        user32 = ctypes.windll.user32
-        if not user32.IsWindowVisible(hwnd):
-            return True
-        length = user32.GetWindowTextLengthW(hwnd)
-        if length <= 0:
-            return True
-        buf = ctypes.create_unicode_buffer(length + 1)
-        user32.GetWindowTextW(hwnd, buf, length + 1)
-        title = buf.value.strip()
-        if title and needle in title.casefold():
-            exact = 0 if title.casefold() == needle else 1
-            matches.append((int(hwnd), title, exact))
-        return True
-
-    ctypes.windll.user32.EnumWindows(enum_proc, 0)
-    if not matches:
-        return 0
-    matches.sort(key=lambda item: (item[2], len(item[1])))
-    return matches[0][0]
-
-
-def _close_window_gracefully(title_part: str) -> bool:
-    hwnd = _find_window_hwnd_for_close(title_part)
-    if not hwnd:
-        return False
-    ctypes.windll.user32.PostMessageW(hwnd, 0x0010, 0, 0)  # WM_CLOSE
-    return True
-
-
-def _resolve_process_names(app_name: str) -> list[str]:
-    normalized = (app_name or "").strip().lower()
-    resolved = APP_ALIASES.get(normalized, app_name).strip()
-    if _is_whatsapp_request(normalized, resolved):
-        return list(APP_PROCESS_NAMES["whatsapp"])
-    key = resolved.lower()
-    if key in APP_PROCESS_NAMES:
-        return list(APP_PROCESS_NAMES[key])
-    if resolved.lower().endswith(".exe"):
-        return [resolved]
-    return [f"{resolved}.exe", resolved]
-
-
-def close_app(app_name: str, force: bool = False) -> str:
-    if not app_name or not app_name.strip():
-        return "Kapatilacak uygulama adi belirtilmedi."
-
-    normalized = app_name.lower().strip()
-    resolved = APP_ALIASES.get(normalized, app_name)
-    title_hint = "WhatsApp" if _is_whatsapp_request(normalized, resolved) else app_name
-
-    closed_window = _close_window_gracefully(title_hint)
-    if closed_window and not force:
-        time.sleep(0.8)
-        if not _find_window_hwnd_for_close(title_hint):
-            return f"{app_name} kapatildi."
-
-    killed: list[str] = []
-    for exe in _resolve_process_names(app_name):
-        try:
-            result = subprocess.run(
-                ["taskkill", "/IM", exe, "/F"],
-                capture_output=True,
-                text=True,
-                timeout=12,
-                encoding="utf-8",
-                errors="replace",
-            )
-            if result.returncode == 0:
-                killed.append(exe)
-        except Exception:
-            continue
-
-    if killed:
-        return f"{app_name} kapatildi ({', '.join(killed)})."
-
-    if closed_window:
-        return f"{app_name} icin kapatma istegi gonderildi."
-
-    return f"{app_name} calisiyor gorunmuyor veya kapatilamadi."

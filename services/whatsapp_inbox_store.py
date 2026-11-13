@@ -27,6 +27,7 @@ def record_inbox_message(
     preview: str = "",
     *,
     full_text: str = "",
+    received_at: float | None = None,
 ) -> None:
     sender_clean = " ".join(str(sender or "").split()).strip()
     if not sender_clean:
@@ -38,7 +39,7 @@ def record_inbox_message(
     entry = InboxMessage(
         sender=sender_clean,
         preview=preview_clean,
-        received_at=time.time(),
+        received_at=received_at or time.time(),
         full_text=full_clean,
     )
     with _lock:

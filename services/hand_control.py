@@ -1,4 +1,27 @@
-"""MediaPipe el takibi → masaustu fare (Tasks API 0.10+ + legacy fallback)."""
+"""Webcam hand tracking → desktop mouse.
+
+Two parts, split so the part that decides things can be tested without a
+camera:
+
+* ``GestureEngine`` — a pure function of (hand landmarks, time) → cursor
+  position + mouse events. No camera, no OS calls.
+* ``HandController`` — the worker thread: takes each *new* camera frame, runs
+  MediaPipe on it, feeds the engine and applies the result through
+  ``computer.input`` (the same SendInput layer the agent uses, so cursor
+  coordinates are DPI-consistent with everything else).
+
+Gestures (mirrored selfie view):
+
+* open hand            → cursor follows the knuckles
+* thumb + index pinch  → short: left click · hold ≥0.35 s: drag
+* thumb + middle pinch → right click
+* index + middle up (✌) → scroll: move the hand up/down
+* fist                 → pause: the cursor stays where it is
+
+Why the knuckles and not the index fingertip: pinching moves the fingertip
+toward the thumb, so a fingertip-driven cursor jumps away from the target at
+the exact moment of the click. The knuckles barely move during a pinch.
+"""
 
 from __future__ import annotations
 
@@ -6,9 +29,8 @@ import logging
 import math
 import threading
 import time
-import traceback
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 logger = logging.getLogger("mira.hand")
@@ -27,641 +49,562 @@ except ImportError:
     HAS_MP = False
     mp = None  # type: ignore
 
-try:
-    import pyautogui
-
-    pyautogui.FAILSAFE = False
-    pyautogui.PAUSE = 0
-    HAS_PYAUTO = True
-except ImportError:
-    HAS_PYAUTO = False
-    pyautogui = None  # type: ignore
-
 MODEL_URL = (
     "https://storage.googleapis.com/mediapipe-models/"
     "hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task"
 )
-MODEL_DIR = Path(__file__).resolve().parent / "models"
-MODEL_PATH = MODEL_DIR / "hand_landmarker.task"
+MODEL_PATH = Path(__file__).resolve().parent / "models" / "hand_landmarker.task"
 
-# 21-el baglantilari (MediaPipe Hands)
-_HAND_CONNECTIONS = [
-    (0, 1), (1, 2), (2, 3), (3, 4),
-    (0, 5), (5, 6), (6, 7), (7, 8),
-    (0, 9), (9, 10), (10, 11), (11, 12),
-    (0, 13), (13, 14), (14, 15), (15, 16),
-    (0, 17), (17, 18), (18, 19), (19, 20),
-    (5, 9), (9, 13), (13, 17),
-]
+# MediaPipe hand landmark indices.
+WRIST = 0
+THUMB_TIP = 4
+INDEX_MCP, INDEX_PIP, INDEX_TIP = 5, 6, 8
+MIDDLE_MCP, MIDDLE_PIP, MIDDLE_TIP = 9, 10, 12
+RING_PIP, RING_TIP = 14, 16
+PINKY_PIP, PINKY_TIP = 18, 20
 
 
-@dataclass
-class HandControlStatus:
-    active: bool = False
-    hand_seen: bool = False
-    pinching: bool = False
-    cursor_x: int = 0
-    cursor_y: int = 0
-    message: str = ""
-    failure_reason: str = ""
+# Hand-landmark inference does not get better above this width (the model
+# resizes internally); downscaling first halves the per-frame colour work.
+PROCESS_WIDTH = 640
+# Preview delivered to the UI, already RGB and resized, so the Tk thread only
+# wraps bytes into an image.
+PREVIEW_SIZE = (440, 330)
+# With no hand in view MediaPipe runs its full-frame palm detector on every
+# frame: ~75 % of a core at 30 FPS (measured). Searching 8× a second costs a
+# fraction of that and adds at most 125 ms before a raised hand is picked up.
+SEARCH_INTERVAL_SEC = 0.125
+SEARCH_AFTER_LOST_SEC = 1.0
 
-
-@dataclass
-class HandDebugInfo:
-    mp_initialized: bool = False
-    mp_init_error: str = ""
-    mp_backend: str = ""
-    pyautogui_ok: bool = False
-    pyautogui_error: str = ""
-    thread_alive: bool = False
-    fps: float = 0.0
-    frames_processed: int = 0
-    frames_none: int = 0
-    frames_black: int = 0
-    last_frame_age_ms: float = -1.0
-    pinch_distance: float = 1.0
-    hand_landmarks_count: int = 0
-    last_exception: str = ""
-    failure_reason: str = ""
-    hand_detected: bool = False
+Point = tuple[float, float]
 
 
 def hand_control_available() -> bool:
-    return HAS_CV2 and HAS_MP and HAS_PYAUTO
-
-
-def hand_preview_available() -> bool:
-    """Landmark onizleme (fare olmadan)."""
     return HAS_CV2 and HAS_MP
 
 
-def hand_controller_from_config(
-    screen_w: int,
-    screen_h: int,
-    *,
-    enable_mouse: bool = True,
-) -> HandController:
-    """config/api_keys.json ayarlarindan HandController olusturur."""
-    try:
-        from app_config import get_app_config_value
-    except ImportError:
-        get_app_config_value = lambda k, d=None: d  # type: ignore
-
-    def _f(key: str, default: float) -> float:
-        return float(get_app_config_value(key, default) or default)
-
-    def _b(key: str, default: bool) -> bool:
-        v = get_app_config_value(key, default)
-        if v in (False, "false", "0", 0):
-            return False
-        if v in (True, "true", "1", 1):
-            return True
-        return bool(default)
-
-    def _i(key: str, default: int) -> int:
-        return int(get_app_config_value(key, default) or default)
-
-    return HandController(
-        screen_w=screen_w,
-        screen_h=screen_h,
-        smoothing=_f("hand_control_smoothing", 0.38),
-        cursor_sensitivity=_f("hand_cursor_sensitivity", 1.0),
-        edge_margin=_f("hand_edge_margin", 0.03),
-        lost_hold_ms=_i("hand_lost_hold_ms", 500),
-        pinch_on=_f("hand_pinch_on", 0.06),
-        pinch_off=_f("hand_pinch_off", 0.085),
-        mirror_cursor=_b("hand_mirror_cursor", False),
-        enable_mouse=enable_mouse,
-    )
-
-
 def missing_deps_message() -> str:
-    parts = []
-    if not HAS_CV2:
-        parts.append("opencv-python")
-    if not HAS_MP:
-        parts.append("mediapipe")
-    if not HAS_PYAUTO:
-        parts.append("pyautogui")
-    return "Kurulum: pip install " + " ".join(parts) if parts else ""
+    parts = [name for name, ok in (("opencv-python", HAS_CV2), ("mediapipe", HAS_MP)) if not ok]
+    return "Quraşdırın: pip install " + " ".join(parts) if parts else ""
 
 
 def ensure_hand_model() -> Path:
-    MODEL_DIR.mkdir(parents=True, exist_ok=True)
     if MODEL_PATH.exists() and MODEL_PATH.stat().st_size > 1000:
         return MODEL_PATH
-    print(f"[MIRA/hand] Model indiriliyor: {MODEL_PATH}")
+    MODEL_PATH.parent.mkdir(parents=True, exist_ok=True)
+    logger.info("Hand model downloading: %s", MODEL_PATH)
     urllib.request.urlretrieve(MODEL_URL, MODEL_PATH)
-    print("[MIRA/hand] Model indirildi.")
     return MODEL_PATH
 
 
-def _test_pyautogui() -> tuple[bool, str]:
-    if not HAS_PYAUTO:
-        return False, "pyautogui yok"
+# ── Filtering ────────────────────────────────────────────────────────────────
+
+class OneEuroFilter:
+    """Adaptive low-pass filter (Casiez et al., CHI 2012).
+
+    A fixed exponential average forces a choice between jitter (when the hand
+    is still) and lag (when it moves). One Euro raises its cutoff with speed:
+    heavy smoothing while aiming, almost none while sweeping across the screen.
+    """
+
+    def __init__(self, min_cutoff: float = 1.0, beta: float = 0.01, d_cutoff: float = 1.0):
+        self.min_cutoff = min_cutoff
+        self.beta = beta
+        self.d_cutoff = d_cutoff
+        self._x: float | None = None
+        self._dx = 0.0
+        self._t = 0.0
+
+    @staticmethod
+    def _alpha(cutoff: float, dt: float) -> float:
+        tau = 1.0 / (2.0 * math.pi * cutoff)
+        return 1.0 / (1.0 + tau / dt)
+
+    def reset(self) -> None:
+        self._x = None
+
+    def __call__(self, x: float, t: float) -> float:
+        if self._x is None:
+            self._x, self._dx, self._t = x, 0.0, t
+            return x
+        dt = max(1e-3, t - self._t)
+        self._t = t
+        dx = (x - self._x) / dt
+        a_d = self._alpha(self.d_cutoff, dt)
+        self._dx = a_d * dx + (1 - a_d) * self._dx
+        cutoff = self.min_cutoff + self.beta * abs(self._dx)
+        a = self._alpha(cutoff, dt)
+        self._x = a * x + (1 - a) * self._x
+        return self._x
+
+
+# ── Gesture engine (pure) ────────────────────────────────────────────────────
+
+@dataclass(frozen=True)
+class GestureConfig:
+    screen_w: int
+    screen_h: int
+    # Fraction of the camera frame ignored on each side. The remaining centre
+    # box maps to the whole screen, so the corners are reachable without
+    # pushing the hand out of the frame, where tracking is lost.
+    frame_margin: float = 0.18
+    mirror: bool = False
+    # Pinch thresholds as a fraction of palm size (wrist → middle knuckle),
+    # so they hold at any distance from the camera.
+    pinch_on: float = 0.30
+    pinch_off: float = 0.45
+    drag_hold_sec: float = 0.35
+    # Cursor stays put this long after a click so releasing the pinch does not
+    # drag the pointer off the target.
+    settle_sec: float = 0.15
+    lost_release_sec: float = 0.5
+    min_cutoff: float = 1.0
+    beta: float = 0.007
+    scroll_deadzone: float = 0.035
+    scroll_speed: float = 45.0  # notches per second per unit of displacement
+
+
+@dataclass
+class GestureOutput:
+    cursor: tuple[int, int] | None = None
+    events: list[tuple[str, ...]] = field(default_factory=list)
+    mode: str = "none"   # none | move | pinch | rpinch | drag | scroll | pause | lost
+    pinch: float = 1.0   # thumb–index distance / palm size
+
+
+def _dist(a: Point, b: Point, aspect: float) -> float:
+    return math.hypot((a[0] - b[0]) * aspect, a[1] - b[1])
+
+
+class GestureEngine:
+    """Turns successive hand poses into cursor positions and mouse events.
+
+    Events are tuples: ("down", button) ("up", button) ("click", button)
+    ("scroll", notches). The engine never touches the OS.
+    """
+
+    # Consecutive frames a pinch must be seen (or released) before it counts,
+    # so a single noisy frame cannot click or drop a drag.
+    CONFIRM_FRAMES = 2
+
+    def __init__(self, config: GestureConfig):
+        self.cfg = config
+        self._fx = OneEuroFilter(config.min_cutoff, config.beta)
+        self._fy = OneEuroFilter(config.min_cutoff, config.beta)
+        self._cursor: tuple[int, int] | None = None
+        self._state = "idle"          # idle | press_left | press_right | drag
+        self._press_t0 = 0.0
+        self._press_frames = 0
+        self._release_frames = 0
+        self._settle_until = 0.0
+        self._last_seen = 0.0
+        self._scroll_ref: float | None = None
+        self._scroll_acc = 0.0
+        self._last_t = 0.0
+
+    @property
+    def dragging(self) -> bool:
+        return self._state == "drag"
+
+    # -- geometry --
+    def _to_screen(self, x: float, y: float) -> tuple[float, float]:
+        m = self.cfg.frame_margin
+        span = max(0.2, 1.0 - 2.0 * m)
+        if self.cfg.mirror:
+            x = 1.0 - x
+        nx = min(1.0, max(0.0, (x - m) / span))
+        ny = min(1.0, max(0.0, (y - m) / span))
+        return nx * (self.cfg.screen_w - 1), ny * (self.cfg.screen_h - 1)
+
+    @staticmethod
+    def _anchor(p: list[Point]) -> Point:
+        return ((p[INDEX_MCP][0] + p[MIDDLE_MCP][0]) / 2,
+                (p[INDEX_MCP][1] + p[MIDDLE_MCP][1]) / 2)
+
+    @staticmethod
+    def _finger_ratio(p: list[Point], tip: int, pip: int, aspect: float) -> float:
+        """Tip-to-wrist over pip-to-wrist: >1.15 extended, <0.9 curled."""
+        return _dist(p[WRIST], p[tip], aspect) / max(1e-6, _dist(p[WRIST], p[pip], aspect))
+
+    # -- main entry points --
+    def lost(self, t: float) -> GestureOutput:
+        out = GestureOutput(cursor=self._cursor, mode="lost")
+        self._press_frames = 0
+        self._scroll_ref = None
+        if self._state in ("press_left", "press_right"):
+            self._state = "idle"            # an unfinished pinch is not a click
+        elif self._state == "drag" and t - self._last_seen > self.cfg.lost_release_sec:
+            # Never leave the button held down because the hand left the frame.
+            out.events.append(("up", "left"))
+            self._state = "idle"
+        if t - self._last_seen > self.cfg.lost_release_sec:
+            self._fx.reset()
+            self._fy.reset()
+        return out
+
+    def update(self, points: list[Point], t: float, aspect: float = 4 / 3) -> GestureOutput:
+        cfg = self.cfg
+        self._last_seen = t
+        dt = max(1e-3, t - self._last_t) if self._last_t else 1 / 30
+        self._last_t = t
+
+        palm = max(1e-6, _dist(points[WRIST], points[MIDDLE_MCP], aspect))
+        pinch_l = _dist(points[THUMB_TIP], points[INDEX_TIP], aspect) / palm
+        pinch_r = _dist(points[THUMB_TIP], points[MIDDLE_TIP], aspect) / palm
+        index = self._finger_ratio(points, INDEX_TIP, INDEX_PIP, aspect)
+        middle = self._finger_ratio(points, MIDDLE_TIP, MIDDLE_PIP, aspect)
+        ring = self._finger_ratio(points, RING_TIP, RING_PIP, aspect)
+        pinky = self._finger_ratio(points, PINKY_TIP, PINKY_PIP, aspect)
+
+        fist = max(index, middle, ring, pinky) < 0.9
+        two_up = index > 1.15 and middle > 1.15 and ring < 0.9 and pinky < 0.9
+
+        ax, ay = self._anchor(points)
+        sx, sy = self._to_screen(ax, ay)
+        out = GestureOutput(pinch=pinch_l)
+
+        # -- pinch state machine (takes priority over poses while engaged) --
+        if self._state == "idle" and not fist:
+            # Touching the middle fingertip brings the index tip close too, so
+            # the decision is "which fingertip is the thumb on", not two
+            # independent thresholds.
+            if min(pinch_l, pinch_r) < cfg.pinch_on:
+                self._press_frames += 1
+                if self._press_frames >= self.CONFIRM_FRAMES:
+                    self._state = "press_left" if pinch_l <= pinch_r else "press_right"
+                    self._press_t0 = t
+            else:
+                self._press_frames = 0
+            self._release_frames = 0
+
+        elif self._state in ("press_left", "drag"):
+            if pinch_l > cfg.pinch_off:
+                self._release_frames += 1
+            else:
+                self._release_frames = 0
+            released = self._release_frames >= self.CONFIRM_FRAMES
+            if self._state == "press_left":
+                if released:
+                    out.events.append(("click", "left"))
+                    self._finish_press(t)
+                elif t - self._press_t0 >= cfg.drag_hold_sec:
+                    out.events.append(("down", "left"))
+                    self._state = "drag"
+            elif released:
+                out.events.append(("up", "left"))
+                self._finish_press(t)
+
+        elif self._state == "press_right":
+            if pinch_r > cfg.pinch_off:
+                self._release_frames += 1
+                if self._release_frames >= self.CONFIRM_FRAMES:
+                    out.events.append(("click", "right"))
+                    self._finish_press(t)
+            else:
+                self._release_frames = 0
+
+        # -- cursor / mode --
+        if self._state in ("press_left", "press_right"):
+            # Frozen on the target while the click is decided.
+            out.mode = "pinch" if self._state == "press_left" else "rpinch"
+        elif self._state == "drag":
+            out.mode = "drag"
+            self._cursor = (int(self._fx(sx, t)), int(self._fy(sy, t)))
+        elif fist:
+            out.mode = "pause"
+            self._scroll_ref = None
+        elif two_up:
+            out.mode = "scroll"
+            out.events.extend(self._scroll(ay, dt))
+        else:
+            self._scroll_ref = None
+            out.mode = "move"
+            fx, fy = self._fx(sx, t), self._fy(sy, t)
+            if t >= self._settle_until:
+                self._cursor = (int(fx), int(fy))
+        if out.mode != "scroll":
+            self._scroll_ref = None
+        out.cursor = self._cursor
+        return out
+
+    def _finish_press(self, t: float) -> None:
+        self._state = "idle"
+        self._press_frames = 0
+        self._release_frames = 0
+        self._settle_until = t + self.cfg.settle_sec
+
+    def _scroll(self, y: float, dt: float) -> list[tuple[str, ...]]:
+        """Joystick-style: distance from where the pose started sets the speed."""
+        if self._scroll_ref is None:
+            self._scroll_ref, self._scroll_acc = y, 0.0
+            return []
+        offset = self._scroll_ref - y           # hand moved up → positive → scroll up
+        dead = self.cfg.scroll_deadzone
+        if abs(offset) <= dead:
+            return []
+        speed = (abs(offset) - dead) * self.cfg.scroll_speed
+        self._scroll_acc += math.copysign(speed * dt, offset)
+        notches = int(self._scroll_acc)
+        if notches == 0:
+            return []
+        self._scroll_acc -= notches
+        return [("scroll", notches)]
+
+
+def gesture_config_from_app_config(screen_w: int, screen_h: int) -> GestureConfig:
     try:
-        pos = pyautogui.position()
-        pyautogui.moveTo(pos.x, pos.y, _pause=False)
-        return True, ""
-    except Exception as exc:
-        return False, str(exc)
+        from app_config import get_app_config_value
+    except ImportError:  # pragma: no cover — only when used outside the app
+        def get_app_config_value(_key, default=None):
+            return default
 
-
-class _HandBackend:
-    backend_name: str = ""
-
-    def process(self, rgb):
-        raise NotImplementedError
-
-    def close(self) -> None:
-        pass
-
-
-class _TasksHandBackend(_HandBackend):
-    backend_name = "tasks"
-
-    def __init__(self):
-        self._landmarker = None
-        self._ts_ms = 0
-
-    def _init(self) -> None:
-        model_path = str(ensure_hand_model())
-        base_options = mp.tasks.BaseOptions(model_asset_path=model_path)
-        options = mp.tasks.vision.HandLandmarkerOptions(
-            base_options=base_options,
-            running_mode=mp.tasks.vision.RunningMode.VIDEO,
-            num_hands=1,
-            min_hand_detection_confidence=0.4,
-            min_hand_presence_confidence=0.4,
-            min_tracking_confidence=0.4,
-        )
-        self._landmarker = mp.tasks.vision.HandLandmarker.create_from_options(options)
-        logger.info("HandLandmarker Tasks API baslatildi.")
-
-    def process(self, rgb):
-        if self._landmarker is None:
-            self._init()
-        self._ts_ms += 33
-        mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
-        return self._landmarker.detect_for_video(mp_image, self._ts_ms)
-
-    def close(self) -> None:
-        if self._landmarker is not None:
-            try:
-                self._landmarker.close()
-            except Exception:
-                traceback.print_exc()
-            self._landmarker = None
-
-
-class _LegacyHandBackend(_HandBackend):
-    backend_name = "solutions"
-
-    def __init__(self):
-        self._hands = None
-
-    def _init(self) -> None:
-        self._hands = mp.solutions.hands.Hands(
-            static_image_mode=False,
-            max_num_hands=1,
-            model_complexity=1,
-            min_detection_confidence=0.4,
-            min_tracking_confidence=0.4,
-        )
-
-    def process(self, rgb):
-        if self._hands is None:
-            self._init()
-        return self._hands.process(rgb)
-
-    def close(self) -> None:
-        if self._hands is not None:
-            try:
-                self._hands.close()
-            except Exception:
-                traceback.print_exc()
-            self._hands = None
-
-
-def create_hand_backend() -> _HandBackend:
-    """MediaPipe 0.10+ Tasks API; yoksa legacy solutions."""
-    if not HAS_MP:
-        raise RuntimeError("mediapipe yok")
-    if hasattr(mp, "tasks"):
+    def num(key: str, default: float) -> float:
         try:
-            backend = _TasksHandBackend()
-            backend._init()
-            return backend
-        except Exception as exc:
-            logger.warning("Tasks API basarisiz, legacy deneniyor: %s", exc)
-            traceback.print_exc()
-    if hasattr(mp, "solutions"):
-        backend = _LegacyHandBackend()
-        backend._init()
-        return backend
-    raise RuntimeError(
-        "Bu mediapipe surumu desteklenmiyor. pip install -U mediapipe"
+            return float(get_app_config_value(key, default))
+        except (TypeError, ValueError):
+            logger.warning("config %s is not a number, using %s", key, default)
+            return default
+
+    return GestureConfig(
+        screen_w=screen_w,
+        screen_h=screen_h,
+        frame_margin=min(0.3, max(0.0, num("hand_frame_margin", 0.18))),
+        mirror=bool(get_app_config_value("hand_mirror_cursor", False)),
+        pinch_on=num("hand_pinch_on_ratio", 0.30),
+        pinch_off=num("hand_pinch_off_ratio", 0.45),
+        min_cutoff=num("hand_filter_min_cutoff", 1.0),
+        beta=num("hand_filter_beta", 0.007),
     )
 
 
-def log_startup_diagnostics() -> None:
-    print("[MIRA/hand] === Hand tracking diagnostik ===")
-    print(f"[MIRA/hand] opencv-python : {'OK' if HAS_CV2 else 'EKSIK'}")
-    print(f"[MIRA/hand] mediapipe     : {'OK' if HAS_MP else 'EKSIK'}")
-    print(f"[MIRA/hand] pyautogui     : {'OK' if HAS_PYAUTO else 'EKSIK'}")
-    if HAS_MP:
-        ver = getattr(mp, "__version__", "?")
-        print(f"[MIRA/hand] mediapipe version: {ver}")
-        try:
-            backend = create_hand_backend()
-            print(f"[MIRA/hand] Hand backend: {backend.backend_name} OK")
-            backend.close()
-        except Exception as exc:
-            print(f"[MIRA/hand] Hand backend FAIL: {exc}")
-            traceback.print_exc()
-    if HAS_PYAUTO:
-        ok, err = _test_pyautogui()
-        print(f"[MIRA/hand] pyautogui moveTo: {'OK' if ok else 'FAIL — ' + err}")
-    print("[MIRA/hand] =================================")
+# ── Controller (camera + MediaPipe + OS) ─────────────────────────────────────
+
+MODE_TEXT = {
+    "none": "Əl axtarılır…",
+    "lost": "Əl görünmür",
+    "move": "Kursor",
+    "pinch": "Klik…",
+    "rpinch": "Sağ klik…",
+    "drag": "Sürükləmə",
+    "scroll": "Sürüşdürmə",
+    "pause": "Pauza (yumruq)",
+}
 
 
-def _extract_landmarks(result):
-    """Tasks veya legacy sonuctan (ix,iy,tx,ty) ve cizim listesi."""
-    if result is None:
+@dataclass
+class HandStatus:
+    active: bool = False
+    mode: str = "none"
+    fps: float = 0.0
+    error: str = ""
+    # 0 = fingers apart … 1 = at the click threshold; drives the UI meter.
+    pinch_level: float = 0.0
+    preview_seq: int = 0
+
+    @property
+    def text(self) -> str:
+        if self.error:
+            return f"Xəta: {self.error}"
+        if not self.active:
+            return "Əl idarəsi bağlıdır"
+        return f"{MODE_TEXT.get(self.mode, self.mode)} · {self.fps:.0f} FPS"
+
+
+def _extract_points(result) -> list[Point] | None:
+    if result is None or not getattr(result, "hand_landmarks", None):
         return None
-    # Legacy
-    if hasattr(result, "multi_hand_landmarks") and result.multi_hand_landmarks:
-        lm = result.multi_hand_landmarks[0].landmark
-        pts = [(p.x, p.y) for p in lm]
-        return pts, lm[8].x, lm[8].y, lm[4].x, lm[4].y
-    # Tasks API
-    if hasattr(result, "hand_landmarks") and result.hand_landmarks:
-        hand = result.hand_landmarks[0]
-        pts = [(p.x, p.y) for p in hand]
-        return pts, hand[8].x, hand[8].y, hand[4].x, hand[4].y
-    return None
+    return [(p.x, p.y) for p in result.hand_landmarks[0]]
 
 
-def _cursor_from_landmarks(points: list[tuple[float, float]]) -> tuple[float, float, float, float]:
-    """Bilek + isaret ucu — parmak cerceveden ciksa bile kursor kaybolmasin."""
-    wx, wy = points[0]
-    ix, iy = points[8]
-    tx, ty = points[4]
-    cx = 0.35 * wx + 0.65 * ix
-    cy = 0.35 * wy + 0.65 * iy
-    return cx, cy, tx, ty
-
-
-def _draw_hand_skeleton(bgr, points: list[tuple[float, float]], *, edge_margin: float = 0.03) -> None:
+def draw_overlay(bgr, points: list[Point] | None, out: GestureOutput, margin: float,
+                 pinch_level: float = 0.0) -> None:
+    """A small, quiet reticle on the tracked point; nothing else is drawn over
+    the image. The ring around it fills as thumb and index close in."""
+    if not points:
+        return
     h, w = bgr.shape[:2]
-    px = [(int(x * w), int(y * h)) for x, y in points]
-    m = max(0.01, min(0.15, edge_margin))
-    x1, y1 = int(m * w), int(m * h)
-    x2, y2 = int((1 - m) * w), int((1 - m) * h)
-    cv2.rectangle(bgr, (x1, y1), (x2, y2), (40, 120, 90), 1, cv2.LINE_AA)
-    for i, j in _HAND_CONNECTIONS:
-        if i < len(px) and j < len(px):
-            cv2.line(bgr, px[i], px[j], (255, 180, 60), 2, cv2.LINE_AA)
-    for i, (x, y) in enumerate(px):
-        r = 5 if i in (4, 8) else 3
-        col = (60, 60, 255) if i == 4 else (80, 220, 255) if i == 8 else (0, 200, 255)
-        cv2.circle(bgr, (x, y), r, col, -1, cv2.LINE_AA)
-    cx, cy, _, _ = _cursor_from_landmarks(points)
-    cv2.circle(bgr, (int(cx * w), int(cy * h)), 7, (80, 255, 120), 2, cv2.LINE_AA)
+    ax = int((points[INDEX_MCP][0] + points[MIDDLE_MCP][0]) / 2 * w)
+    ay = int((points[INDEX_MCP][1] + points[MIDDLE_MCP][1]) / 2 * h)
+    pressing = out.mode in ("pinch", "rpinch", "drag")
+    colour = (83, 180, 245) if pressing else (255, 212, 95)          # BGR: amber / soft cyan
+    cv2.circle(bgr, (ax, ay), 11, (255, 255, 255), 1, cv2.LINE_AA)
+    cv2.circle(bgr, (ax, ay), 3, colour, -1, cv2.LINE_AA)
+    if pinch_level > 0.05:
+        cv2.ellipse(bgr, (ax, ay), (15, 15), -90, 0, int(360 * pinch_level),
+                    (155, 222, 74) if pinch_level >= 0.999 else colour, 2, cv2.LINE_AA)
 
 
 class HandController:
-    def __init__(
-        self,
-        *,
-        screen_w: int,
-        screen_h: int,
-        smoothing: float = 0.38,
-        cursor_sensitivity: float = 1.0,
-        pinch_on: float = 0.06,
-        pinch_off: float = 0.085,
-        edge_margin: float = 0.03,
-        lost_hold_ms: int = 500,
-        mirror_cursor: bool = False,
-        enable_mouse: bool = True,
-        drag_hold_sec: float = 0.14,
-        click_max_move_px: int = 28,
-        click_max_duration_sec: float = 0.38,
-    ):
-        self.screen_w = max(1, int(screen_w))
-        self.screen_h = max(1, int(screen_h))
-        self.smoothing = max(0.05, min(0.95, float(smoothing)))
-        self.cursor_sensitivity = max(0.5, min(1.5, float(cursor_sensitivity)))
-        self.pinch_on = pinch_on
-        self.pinch_off = pinch_off
-        self.edge_margin = max(0.01, min(0.12, float(edge_margin)))
-        self.lost_hold_sec = max(0.1, min(2.0, lost_hold_ms / 1000.0))
-        self.mirror_cursor = mirror_cursor
-        self.enable_mouse = enable_mouse
-        self.drag_hold_sec = drag_hold_sec
-        self.click_max_move_px = click_max_move_px
-        self.click_max_duration_sec = click_max_duration_sec
+    """Worker thread: new camera frame → landmarks → GestureEngine → mouse."""
 
-        self._smooth_nx = 0.5
-        self._smooth_ny = 0.5
-        self._last_hand_time = 0.0
-        self._pinching = False
-        self._dragging = False
-        self._pinch_t0 = 0.0
-        self._pinch_sx = 0
-        self._pinch_sy = 0
+    def __init__(self, config: GestureConfig, *, enable_mouse: bool = True):
+        self.config = config
+        self.enable_mouse = enable_mouse
+        self._engine = GestureEngine(config)
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._lock = threading.Lock()
-        self._preview_lock = threading.Lock()
-        self.status = HandControlStatus()
-        self.debug = HandDebugInfo()
-        self._backend: _HandBackend | None = None
-        self._annotated_bgr = None
-        self._fps_times: list[float] = []
-        self._frame_provider = None
+        self._preview = None
+        self._status = HandStatus()
+        # Optional callable(rgb, mode, fps, error) -> picture. Set by the UI so
+        # the HUD is composited here, off the Tk thread; None = raw RGB preview.
+        self.renderer = None
 
-    def _init_backend(self) -> bool:
-        try:
-            self._backend = create_hand_backend()
-            self.debug.mp_initialized = True
-            self.debug.mp_backend = self._backend.backend_name
-            self.debug.mp_init_error = ""
-            return True
-        except Exception as exc:
-            self.debug.mp_initialized = False
-            self.debug.mp_init_error = str(exc)
-            self.debug.failure_reason = str(exc)
-            traceback.print_exc()
-            return False
-
-    def start(self, frame_provider) -> tuple[bool, str]:
-        if not HAS_CV2:
-            return False, "opencv-python eksik"
-        if not HAS_MP:
-            return False, "mediapipe eksik"
-        if not self._init_backend():
-            return False, self.debug.mp_init_error or "MediaPipe baslatilamadi"
-
-        if self.enable_mouse:
-            if not HAS_PYAUTO:
-                return False, "pyautogui eksik"
-            ok, err = _test_pyautogui()
-            self.debug.pyautogui_ok = ok
-            self.debug.pyautogui_error = err
-            if not ok:
-                return False, f"pyautogui: {err}"
-
-        if self._thread and self._thread.is_alive():
+    def start(self, camera) -> tuple[bool, str]:
+        """camera: a running MiraCamera (needs latest_frame())."""
+        if not hand_control_available():
+            return False, missing_deps_message()
+        if self.is_running():
             return True, ""
-
-        self._frame_provider = frame_provider
+        try:
+            landmarker = self._create_landmarker()
+        except Exception as exc:
+            logger.exception("HandLandmarker init failed")
+            return False, f"MediaPipe başlamadı: {exc}"
+        self._engine = GestureEngine(self.config)
         self._stop.clear()
         with self._lock:
-            self.status = HandControlStatus(active=True, message="El kontrolu basliyor...")
-            self.debug.thread_alive = True
-            self.debug.failure_reason = ""
-
-        self._thread = threading.Thread(
-            target=self._loop, daemon=True, name="mira-hand-control",
-        )
+            self._status = HandStatus(active=True)
+        self._thread = threading.Thread(target=self._loop, args=(camera, landmarker),
+                                        daemon=True, name="mira-hand")
         self._thread.start()
-        print(f"[MIRA/hand] Thread basladi (backend={self.debug.mp_backend})")
         return True, ""
 
     def stop(self) -> None:
         self._stop.set()
         if self._thread and self._thread.is_alive():
-            self._thread.join(timeout=2.5)
+            self._thread.join(timeout=2.0)
         self._thread = None
-        self._frame_provider = None
-
-        if (self._pinching or self._dragging) and HAS_PYAUTO and self.enable_mouse:
-            try:
-                pyautogui.mouseUp()
-            except Exception:
-                traceback.print_exc()
-        self._pinching = False
-        self._dragging = False
-
-        if self._backend is not None:
-            self._backend.close()
-            self._backend = None
-
-        with self._preview_lock:
-            self._annotated_bgr = None
         with self._lock:
-            self.status = HandControlStatus(active=False, message="Kapali")
-            self.debug.thread_alive = False
-            self.debug.hand_detected = False
+            self._preview = None
+            self._status = HandStatus(active=False)
 
     def is_running(self) -> bool:
         return bool(self._thread and self._thread.is_alive())
 
-    def get_preview_bgr(self):
-        with self._preview_lock:
-            if self._annotated_bgr is None:
-                return None
-            return self._annotated_bgr.copy()
-
-    def _loop(self) -> None:
-        while not self._stop.is_set():
-            t0 = time.perf_counter()
-            try:
-                frame = self._frame_provider() if self._frame_provider else None
-                if frame is None:
-                    with self._lock:
-                        self.debug.frames_none += 1
-                        if self.debug.frames_none in (1, 2, 3):
-                            logger.debug("frame_provider None (n=%d)", self.debug.frames_none)
-                    time.sleep(0.02)
-                    continue
-                if _is_black_frame(frame):
-                    with self._lock:
-                        self.debug.frames_black += 1
-                        self.status.failure_reason = "Kamera siyah/bos"
-                    time.sleep(0.02)
-                    continue
-                self._process_bgr(frame)
-                with self._lock:
-                    self.debug.frames_processed += 1
-            except Exception as exc:
-                with self._lock:
-                    self.debug.last_exception = f"{type(exc).__name__}: {exc}"
-                    self.status.failure_reason = str(exc)
-                traceback.print_exc()
-            elapsed = time.perf_counter() - t0
-            self._update_fps(elapsed)
-            time.sleep(max(0.001, 0.016 - elapsed))
-
-    def _update_fps(self, frame_time: float) -> None:
-        self._fps_times.append(frame_time)
-        if len(self._fps_times) > 30:
-            self._fps_times.pop(0)
-        avg = sum(self._fps_times) / len(self._fps_times)
+    def get_preview_rgb(self):
+        """(sequence, preview) — the renderer's picture if one is set, else an
+        RGB array of PREVIEW_SIZE; (seq, None) before the first frame."""
         with self._lock:
-            self.debug.fps = 1.0 / avg if avg > 0 else 0.0
+            return self._status.preview_seq, self._preview
 
-    def _process_bgr(self, bgr) -> None:
-        annotated = bgr.copy()
-        if self._backend is None:
-            return
+    def get_status(self) -> HandStatus:
+        with self._lock:
+            st = self._status
+            return HandStatus(st.active, st.mode, st.fps, st.error, st.pinch_level,
+                              st.preview_seq)
 
-        rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-        if not rgb.flags["C_CONTIGUOUS"]:
-            rgb = rgb.copy()
-        rgb.flags.writeable = False
-
-        result = self._backend.process(rgb)
-        extracted = _extract_landmarks(result)
-
-        if extracted is None:
-            hold = (time.time() - self._last_hand_time) < self.lost_hold_sec
-            label = "EL KAYIP — kursor sabit" if hold else "EL YOK"
-            cv2.putText(
-                annotated, label, (12, 28),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.65, (80, 180, 255), 2, cv2.LINE_AA,
-            )
-            with self._preview_lock:
-                self._annotated_bgr = annotated
-            with self._lock:
-                if hold:
-                    self.status.hand_seen = True
-                    self.debug.hand_detected = False
-                    self.status.message = "El gecici kayip — kursor bekliyor"
-                else:
-                    self.status.hand_seen = False
-                    self.debug.hand_detected = False
-                    self.status.message = "El algilanmadi"
-            if hold and HAS_PYAUTO and self.enable_mouse:
-                sx = int(self._smooth_nx * self.screen_w)
-                sy = int(self._smooth_ny * self.screen_h)
-                pyautogui.moveTo(sx, sy, _pause=False)
-            return
-
-        points, _ix, _iy, tx, ty = extracted
-        ix, iy, tx, ty = _cursor_from_landmarks(points)
-        self._last_hand_time = time.time()
-        _draw_hand_skeleton(annotated, points, edge_margin=self.edge_margin)
-
-        pinch_dist = math.hypot(ix - tx, iy - ty)
-
-        nx, ny = self._map_hand_to_normalized(ix, iy)
-        a = self.smoothing
-        self._smooth_nx = self._smooth_nx * (1 - a) + nx * a
-        self._smooth_ny = self._smooth_ny * (1 - a) + ny * a
-        sx = int(self._smooth_nx * self.screen_w)
-        sy = int(self._smooth_ny * self.screen_h)
-
-        if HAS_PYAUTO and self.enable_mouse:
-            pyautogui.moveTo(sx, sy, _pause=False)
-
-        now = time.time()
-        if not self._pinching and pinch_dist < self.pinch_on:
-            self._pinching = True
-            self._dragging = False
-            self._pinch_t0 = now
-            self._pinch_sx = sx
-            self._pinch_sy = sy
-        elif self._pinching:
-            moved = math.hypot(sx - self._pinch_sx, sy - self._pinch_sy)
-            if (
-                not self._dragging
-                and HAS_PYAUTO
-                and self.enable_mouse
-                and (now - self._pinch_t0 >= self.drag_hold_sec or moved >= self.click_max_move_px)
-            ):
-                pyautogui.mouseDown()
-                self._dragging = True
-
-            if pinch_dist > self.pinch_off:
-                duration = now - self._pinch_t0
-                if HAS_PYAUTO and self.enable_mouse:
-                    if self._dragging:
-                        pyautogui.mouseUp()
-                    elif duration <= self.click_max_duration_sec and moved < self.click_max_move_px:
-                        pyautogui.click(x=sx, y=sy)
-                self._pinching = False
-                self._dragging = False
-
-        cv2.putText(annotated, "HAND DETECTED", (12, 28),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, (80, 255, 120), 2, cv2.LINE_AA)
-        cv2.putText(
-            annotated,
-            f"pinch={pinch_dist:.3f}  FPS={self.debug.fps:.0f}",
-            (12, 52), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (200, 220, 255), 1, cv2.LINE_AA,
+    @staticmethod
+    def _create_landmarker():
+        options = mp.tasks.vision.HandLandmarkerOptions(
+            base_options=mp.tasks.BaseOptions(model_asset_path=str(ensure_hand_model())),
+            running_mode=mp.tasks.vision.RunningMode.VIDEO,
+            num_hands=1,
+            min_hand_detection_confidence=0.5,
+            min_hand_presence_confidence=0.5,
+            min_tracking_confidence=0.5,
         )
+        return mp.tasks.vision.HandLandmarker.create_from_options(options)
 
-        with self._preview_lock:
-            self._annotated_bgr = annotated
-        with self._lock:
-            self.status.hand_seen = True
-            self.debug.hand_detected = True
-            self.debug.hand_landmarks_count = len(points)
-            self.debug.pinch_distance = pinch_dist
-            self.status.pinching = self._pinching
-            self.status.cursor_x = sx
-            self.status.cursor_y = sy
-            self.status.failure_reason = ""
-            if self._dragging:
-                self.status.message = "PINCH — surukle"
-            elif self._pinching:
-                self.status.message = "Pinch — tiklamak icin birak"
-            else:
-                self.status.message = "Kursor aktif"
+    def _apply(self, out: GestureOutput) -> None:
+        from computer import input as mouse
 
-    def _map_hand_to_normalized(self, ix: float, iy: float) -> tuple[float, float]:
-        """Kamera kenarlarindaki el pozisyonunu tam ekrana yay."""
-        raw_x = (1.0 - ix) if self.mirror_cursor else ix
-        raw_y = iy
-        m = self.edge_margin
-        span = max(0.35, 1.0 - 2.0 * m)
-        nx = (raw_x - m) / span
-        ny = (raw_y - m) / span
-        nx = max(0.0, min(1.0, nx))
-        ny = max(0.0, min(1.0, ny))
-        gain = self.cursor_sensitivity
-        if abs(gain - 1.0) > 0.02:
-            nx = 0.5 + (nx - 0.5) * gain
-            ny = 0.5 + (ny - 0.5) * gain
-            nx = max(0.0, min(1.0, nx))
-            ny = max(0.0, min(1.0, ny))
-        return nx, ny
+        if out.cursor is not None and out.mode in ("move", "drag"):
+            mouse.move_to(*out.cursor, smooth=False)
+        for event in out.events:
+            kind = event[0]
+            if kind == "click":
+                mouse.click(button=event[1], move_first=False)
+            elif kind == "down":
+                mouse.mouse_down(event[1])
+            elif kind == "up":
+                mouse.mouse_up(event[1])
+            elif kind == "scroll":
+                mouse.scroll(int(event[1]))
 
-    def get_status(self) -> HandControlStatus:
-        with self._lock:
-            return HandControlStatus(
-                active=self.status.active,
-                hand_seen=self.status.hand_seen,
-                pinching=self.status.pinching,
-                cursor_x=self.status.cursor_x,
-                cursor_y=self.status.cursor_y,
-                message=self.status.message,
-                failure_reason=self.status.failure_reason,
-            )
+    def _loop(self, camera, landmarker) -> None:
+        last_seq, last_ts, last_run, last_hand = -1, 0, 0.0, 0.0
+        frame_times: list[float] = []
+        preview_seq = 0
+        try:
+            while not self._stop.is_set():
+                seq, frame = camera.latest_frame()
+                # Re-running the model on a frame it has already seen only
+                # burns CPU and feeds MediaPipe a fake timeline.
+                if frame is None or seq == last_seq:
+                    self._stop.wait(0.004)
+                    continue
+                now = time.monotonic()
+                searching = now - last_hand > SEARCH_AFTER_LOST_SEC
+                if searching and now - last_run < SEARCH_INTERVAL_SEC:
+                    self._stop.wait(0.01)
+                    continue
+                last_seq, last_run = seq, now
 
-    def get_debug(self) -> HandDebugInfo:
-        with self._lock:
-            return HandDebugInfo(
-                mp_initialized=self.debug.mp_initialized,
-                mp_init_error=self.debug.mp_init_error,
-                mp_backend=self.debug.mp_backend,
-                pyautogui_ok=self.debug.pyautogui_ok,
-                pyautogui_error=self.debug.pyautogui_error,
-                thread_alive=self.debug.thread_alive,
-                fps=self.debug.fps,
-                frames_processed=self.debug.frames_processed,
-                frames_none=self.debug.frames_none,
-                frames_black=self.debug.frames_black,
-                pinch_distance=self.debug.pinch_distance,
-                hand_landmarks_count=self.debug.hand_landmarks_count,
-                last_exception=self.debug.last_exception,
-                failure_reason=self.debug.failure_reason,
-                hand_detected=self.debug.hand_detected,
-            )
+                h, w = frame.shape[:2]
+                if w > PROCESS_WIDTH:
+                    frame = cv2.resize(frame, (PROCESS_WIDTH, int(h * PROCESS_WIDTH / w)),
+                                       interpolation=cv2.INTER_AREA)
+                    h, w = frame.shape[:2]
+                rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                ts = max(last_ts + 1, int(now * 1000))   # must strictly increase
+                last_ts = ts
+                result = landmarker.detect_for_video(
+                    mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb), ts)
+
+                points = _extract_points(result)
+                if points:
+                    last_hand = now
+                out = (self._engine.update(points, now, aspect=w / h)
+                       if points else self._engine.lost(now))
+                if self.enable_mouse:
+                    self._apply(out)
+
+                cfg = self.config
+                pinch_level = (0.0 if not points else
+                               min(1.0, max(0.0, (cfg.pinch_off * 2 - out.pinch)
+                                            / (cfg.pinch_off * 2 - cfg.pinch_on))))
+                draw_overlay(frame, points, out, cfg.frame_margin, pinch_level)
+                renderer = self.renderer
+                if renderer is not None:
+                    # The renderer sizes the picture for its panel from the full
+                    # frame, so an enlarged panel is not an upscaled thumbnail.
+                    preview = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                else:
+                    preview = cv2.cvtColor(cv2.resize(frame, PREVIEW_SIZE, interpolation=cv2.INTER_AREA),
+                                           cv2.COLOR_BGR2RGB)
+                frame_times.append(now)
+                frame_times = frame_times[-30:]
+                fps = ((len(frame_times) - 1) / (frame_times[-1] - frame_times[0])
+                       if len(frame_times) > 1 and frame_times[-1] > frame_times[0] else 0.0)
+                if renderer is not None:
+                    mode = "none" if searching and not points else out.mode
+                    preview = renderer(preview, mode, fps)
+                preview_seq += 1
+                with self._lock:
+                    self._preview = preview
+                    self._status.mode = "none" if searching and not points else out.mode
+                    self._status.fps = fps
+                    self._status.error = ""
+                    self._status.pinch_level = pinch_level
+                    self._status.preview_seq = preview_seq
+        except Exception as exc:
+            logger.exception("hand loop crashed")
+            with self._lock:
+                self._status.error = str(exc)
+        finally:
+            if self._engine.dragging and self.enable_mouse:
+                from computer import input as mouse
+                mouse.mouse_up("left")
+            landmarker.close()
 
 
-def _is_black_frame(bgr, threshold: float = 12.0) -> bool:
-    if not HAS_CV2 or bgr is None or bgr.size == 0:
-        return True
-    return float(bgr.mean()) < threshold
+def log_startup_diagnostics() -> None:
+    logger.info("hand tracking: opencv=%s mediapipe=%s (%s)", HAS_CV2, HAS_MP,
+                getattr(mp, "__version__", "-") if HAS_MP else "-")
+    if hand_control_available():
+        try:
+            HandController._create_landmarker().close()
+            logger.info("hand tracking: HandLandmarker OK")
+        except Exception:
+            logger.exception("hand tracking: HandLandmarker FAILED")

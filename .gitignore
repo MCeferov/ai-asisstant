@@ -1,0 +1,20 @@
+# ── Secrets — never commit ───────────────────────────────────────────────────
+.env
+config/api_keys.json
+
+# ── User data ────────────────────────────────────────────────────────────────
+memory/memory.json
+memory/phone_book.json
+memory/location_cache.json
+
+# ── Python ───────────────────────────────────────────────────────────────────
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+venv/
+.venv/
+
+# ── Runtime output ───────────────────────────────────────────────────────────
+logs/
+*.log

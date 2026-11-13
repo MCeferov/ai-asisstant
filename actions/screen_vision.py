@@ -26,23 +26,26 @@ except ImportError:
     HAS_MSS = False
 
 
+# "-latest" aliases follow Google's current Flash release; a pinned name
+# (gemini-2.0-flash) was retired and every call paid a 404 before falling back.
 VISION_MODELS = (
-    "models/gemini-2.0-flash",
-    "models/gemini-2.5-flash-lite",
+    "models/gemini-flash-latest",
+    "models/gemini-flash-lite-latest",
     "models/gemini-2.5-flash",
 )
+_user32 = ctypes.WinDLL("user32")   # private instance; see computer/desktop.py
 VISION_MAX_DIMENSION = 1800
 VISION_MAX_INLINE_BYTES = 5_500_000
 
 
 def _get_active_window_title() -> str:
     try:
-        hwnd = ctypes.windll.user32.GetForegroundWindow()
-        length = ctypes.windll.user32.GetWindowTextLengthW(hwnd)
+        hwnd = _user32.GetForegroundWindow()
+        length = _user32.GetWindowTextLengthW(hwnd)
         if length <= 0:
             return ""
         buf = ctypes.create_unicode_buffer(length + 1)
-        ctypes.windll.user32.GetWindowTextW(hwnd, buf, length + 1)
+        _user32.GetWindowTextW(hwnd, buf, length + 1)
         return buf.value.strip()
     except Exception:
         return ""
@@ -55,19 +58,19 @@ def _find_window_hwnd(title_part: str) -> tuple[int, str]:
 
     @ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
     def enum_proc(hwnd, _):
-        if not ctypes.windll.user32.IsWindowVisible(hwnd):
+        if not _user32.IsWindowVisible(hwnd):
             return True
-        length = ctypes.windll.user32.GetWindowTextLengthW(hwnd)
+        length = _user32.GetWindowTextLengthW(hwnd)
         if length <= 0:
             return True
         buf = ctypes.create_unicode_buffer(length + 1)
-        ctypes.windll.user32.GetWindowTextW(hwnd, buf, length + 1)
+        _user32.GetWindowTextW(hwnd, buf, length + 1)
         title = buf.value.strip()
         if title and title_part_cf in title.casefold():
             matches.append((int(hwnd), title))
         return True
 
-    ctypes.windll.user32.EnumWindows(enum_proc, 0)
+    _user32.EnumWindows(enum_proc, 0)
     if not matches:
         return 0, ""
 
@@ -84,7 +87,7 @@ def focus_window(title_part: str, wait_sec: float = 0.8) -> tuple[bool, str]:
     hwnd, title = _find_window_hwnd(title_part)
     if not hwnd:
         return False, ""
-    user32 = ctypes.windll.user32
+    user32 = _user32
     user32.ShowWindow(hwnd, 9)  # SW_RESTORE
     user32.SetForegroundWindow(hwnd)
     time.sleep(max(0.2, wait_sec))
@@ -96,7 +99,7 @@ def _capture_hwnd_to_image(hwnd: int) -> Image.Image | None:
     if not HAS_MSS:
         return None
 
-    user32 = ctypes.windll.user32
+    user32 = _user32
     if user32.IsIconic(hwnd):
         user32.ShowWindow(hwnd, 9)
         time.sleep(0.2)
@@ -146,7 +149,7 @@ def capture_window_by_title(
     if not hwnd:
         return False, f"'{title_part}' penceresi bulunamadi.", ""
 
-    user32 = ctypes.windll.user32
+    user32 = _user32
     img: Image.Image | None = None
 
     if not focus:

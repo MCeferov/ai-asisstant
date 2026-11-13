@@ -129,11 +129,45 @@ def delete_memory(category: str = "", key: str = "", match_text: str = "") -> st
     return "Eslestigim bir hafiza kaydi bulamadim."
 
 
+# Learned behaviour lives in ordinary memory categories, so it is stored,
+# shown and deleted exactly like any other memory — no second system.
+LESSONS = "lessons"            # rules the model wrote after a correction or failure
+CONTACTS = "contacts"          # spoken name → full chat name, learned from verified chats
+_MAX_LESSONS_IN_PROMPT = 40
+
+
+def _contact_key(spoken: str) -> str:
+    return " ".join(_normalize_text(spoken).split())
+
+
+def learned_contact(spoken: str) -> str:
+    """Full chat name this spoken name resolved to last time, or ""."""
+    entry = load_memory().get(CONTACTS, {}).get(_contact_key(spoken))
+    if isinstance(entry, dict):
+        return str(entry.get("value", "")).strip()
+    return str(entry or "").strip()
+
+
+def remember_contact(spoken: str, full_name: str) -> None:
+    key, full = _contact_key(spoken), " ".join(str(full_name or "").split())
+    if key and full and key != _contact_key(full) and learned_contact(spoken) != full:
+        update_memory({CONTACTS: {key: {"value": full}}})
+
+
+def forget_contact(spoken: str) -> None:
+    mem = load_memory()
+    if mem.get(CONTACTS, {}).pop(_contact_key(spoken), None) is not None:
+        _write_memory(mem)
+
+
 def format_memory_for_prompt(memory: dict) -> str:
     if not memory:
         return ""
-    lines = ["[KULLANICI HAKKINDA BİLGİLER]"]
+    lessons = memory.get(LESSONS) or {}
+    lines = ["[İSTİFADƏÇİ HAQQINDA BİLGİLƏR]"]
     for category, items in memory.items():
+        if category == LESSONS:
+            continue
         if isinstance(items, dict):
             for key, val in items.items():
                 if category == "whatsapp_contacts" and isinstance(val, dict):
@@ -149,4 +183,10 @@ def format_memory_for_prompt(memory: dict) -> str:
                     lines.append(f"  {category}/{key}: {value}")
         else:
             lines.append(f"  {category}: {items}")
+    if isinstance(lessons, dict) and lessons:
+        lines.append("")
+        lines.append("[ÖYRƏNDİKLƏRİN — əvvəlki səhvlərdən və düzəlişlərdən; bunlara ƏMƏL ET]")
+        for key, val in list(lessons.items())[-_MAX_LESSONS_IN_PROMPT:]:
+            value = val.get("value", val) if isinstance(val, dict) else val
+            lines.append(f"  - {value}")
     return "\n".join(lines)
